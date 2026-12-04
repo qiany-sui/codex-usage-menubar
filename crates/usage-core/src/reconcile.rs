@@ -10,6 +10,7 @@ mod quota;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use cycles::{recalculate_cycle_usage, shared_cycles};
 pub use cycles::{reconciled_session_quota_history, update_cycles};
 use quota::QuotaObservations;
 

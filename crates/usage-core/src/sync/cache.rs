@@ -1,0 +1,326 @@
+use super::protocol::{DayDocument, DayKey, Entry, MAX_BYTES};
+use anyhow::{Result, ensure};
+use chrono::NaiveDate;
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+#[derive(Default)]
+pub(super) struct CachedDay {
+    pub entry: Option<Entry>,
+    pub document: Option<DayDocument>,
+    pub sent: Option<(String, String)>,
+    pub upload_attempts: i64,
+    pub download_attempts: i64,
+}
+
+pub(super) struct Cache {
+    db: Connection,
+    pub days: BTreeMap<DayKey, CachedDay>,
+    pub has_manifest: bool,
+    pub last_success: Option<f64>,
+    loaded_from: Option<NaiveDate>,
+}
+
+impl Cache {
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Connection::open(path)?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS days (
+                device TEXT NOT NULL, day TEXT NOT NULL, entry BLOB, document BLOB,
+                applied_entry BLOB,
+                fingerprint TEXT, sent_revision TEXT, upload_attempts INTEGER NOT NULL DEFAULT 0,
+                download_attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (device, day)
+            );
+            CREATE INDEX IF NOT EXISTS days_by_day ON days (day);
+            CREATE TABLE IF NOT EXISTS pending (
+                device TEXT NOT NULL, day TEXT NOT NULL, is_upload INTEGER NOT NULL,
+                PRIMARY KEY (device, day, is_upload)
+            );
+            CREATE TABLE IF NOT EXISTS last_sync (id INTEGER PRIMARY KEY CHECK(id = 1), time REAL);",
+        )?;
+        let last_sync = db
+            .query_row("SELECT time FROM last_sync WHERE id = 1", [], |row| {
+                row.get::<_, Option<f64>>(0)
+            })
+            .optional()?;
+        Ok(Self {
+            db,
+            days: BTreeMap::new(),
+            has_manifest: last_sync.is_some(),
+            last_success: last_sync.flatten().filter(|time| time.is_finite()),
+            loaded_from: None,
+        })
+    }
+
+    pub fn load_window(&mut self, from: NaiveDate) -> Result<()> {
+        if let Some(previous) = self.loaded_from
+            && previous <= from
+        {
+            if previous < from {
+                self.days.retain(|(_, day), _| *day >= from);
+                self.loaded_from = Some(from);
+            }
+            return Ok(());
+        }
+        let mut days = BTreeMap::new();
+        {
+            let mut statement = self.db.prepare(
+                "SELECT device, day, entry,
+                    CASE WHEN length(document) <= ? THEN document END,
+                    fingerprint, sent_revision, upload_attempts, download_attempts, applied_entry
+                 FROM days WHERE day >= ?",
+            )?;
+            let mut rows = statement.query(params![MAX_BYTES as i64, from.to_string()])?;
+            while let Some(row) = rows.next()? {
+                let device = row.get::<_, String>(0)?;
+                let text_day = row.get::<_, String>(1)?;
+                let Ok(day) = text_day.parse::<NaiveDate>() else {
+                    continue;
+                };
+                if day.to_string() != text_day {
+                    continue;
+                }
+                let key = (device, day);
+                let entry = row
+                    .get_ref(2)?
+                    .as_blob()
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Entry>(bytes).ok())
+                    .filter(|entry| entry.validate().is_ok() && entry.key() == key);
+                let mut document = row
+                    .get_ref(3)?
+                    .as_blob()
+                    .ok()
+                    .and_then(|bytes| DayDocument::decode(bytes).ok())
+                    .filter(|document| document.entry().key() == key);
+                if let Some(document) = &mut document {
+                    let applied = row
+                        .get_ref(8)?
+                        .as_blob()
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Entry>(bytes).ok())
+                        .filter(|entry| entry.validate().is_ok());
+                    if let Some(metadata) = &applied {
+                        apply_metadata(document, metadata);
+                    }
+                }
+                let sent = row
+                    .get::<_, Option<String>>(4)?
+                    .zip(row.get::<_, Option<String>>(5)?);
+                days.insert(
+                    key,
+                    CachedDay {
+                        entry,
+                        document,
+                        sent,
+                        upload_attempts: row.get(6)?,
+                        download_attempts: row.get(7)?,
+                    },
+                );
+            }
+        }
+        self.days = days;
+        self.loaded_from = Some(from);
+        Ok(())
+    }
+
+    pub fn pending_count(&self) -> Result<usize> {
+        let from = self
+            .loaded_from
+            .map(|day| day.to_string())
+            .unwrap_or_default();
+        let count = self.db.query_row(
+            "SELECT COUNT(*) FROM (SELECT device, day FROM pending WHERE day >= ? GROUP BY device, day)",
+            [from],
+            |row| row.get::<_, i64>(0),
+        )?;
+        Ok(usize::try_from(count)?)
+    }
+
+    pub fn update_upload_queue<'a>(
+        &mut self,
+        device_id: &str,
+        verified_range: Option<(NaiveDate, NaiveDate)>,
+        keys: impl IntoIterator<Item = &'a DayKey>,
+    ) -> Result<()> {
+        let tx = self.db.transaction()?;
+        if let Some((from, to)) = verified_range {
+            tx.execute(
+                "DELETE FROM pending WHERE device = ? AND day BETWEEN ? AND ? AND is_upload = 1",
+                params![device_id, from.to_string(), to.to_string()],
+            )?;
+        }
+        for key in keys {
+            set_pending(&tx, &key.0, key.1, true, true)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn save_entries(
+        &mut self,
+        from: NaiveDate,
+        entries: impl IntoIterator<Item = Entry>,
+    ) -> Result<()> {
+        let entries: Vec<_> = entries.into_iter().collect();
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "UPDATE days SET entry = NULL WHERE day >= ? AND entry IS NOT NULL",
+            [from.to_string()],
+        )?;
+        tx.execute(
+            "DELETE FROM pending WHERE day >= ? AND is_upload = 0",
+            [from.to_string()],
+        )?;
+        for entry in &entries {
+            let applied = should_apply(self.days.get(&entry.key()), entry);
+            let bytes = serde_json::to_vec(entry)?;
+            tx.execute(
+                "INSERT INTO days (device, day, entry, applied_entry) VALUES (?, ?, ?, ?)
+                 ON CONFLICT(device, day) DO UPDATE SET entry = excluded.entry,
+                    applied_entry = COALESCE(excluded.applied_entry, days.applied_entry)",
+                params![
+                    entry.device.id,
+                    entry.day.to_string(),
+                    bytes,
+                    applied.then_some(&bytes)
+                ],
+            )?;
+            if !applied {
+                set_pending(&tx, &entry.device.id, entry.day, false, true)?;
+            }
+        }
+        // 空清单也是已知状态；和清单内容一起提交，日期传输失败仍可恢复。
+        tx.execute("INSERT OR IGNORE INTO last_sync (id) VALUES (1)", [])?;
+        tx.commit()?;
+        self.has_manifest = true;
+        for ((_, day), row) in &mut self.days {
+            if *day >= from {
+                row.entry = None;
+            }
+        }
+        for entry in entries {
+            self.observe_entry(entry);
+        }
+        Ok(())
+    }
+
+    pub fn save_sent(&mut self, entry: Entry, fingerprint: String) -> Result<()> {
+        let applied = should_apply(self.days.get(&entry.key()), &entry);
+        let bytes = serde_json::to_vec(&entry)?;
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO days (device, day, entry, fingerprint, sent_revision, applied_entry) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(device, day) DO UPDATE SET entry = excluded.entry,
+                fingerprint = excluded.fingerprint, sent_revision = excluded.sent_revision,
+                applied_entry = COALESCE(excluded.applied_entry, days.applied_entry)",
+            params![
+                entry.device.id, entry.day.to_string(), bytes, fingerprint, entry.revision,
+                applied.then_some(&bytes)
+            ],
+        )?;
+        set_pending(&tx, &entry.device.id, entry.day, true, false)?;
+        set_pending(&tx, &entry.device.id, entry.day, false, !applied)?;
+        tx.commit()?;
+        let row = self.days.entry(entry.key()).or_default();
+        row.sent = Some((fingerprint, entry.revision.clone()));
+        self.observe_entry(entry);
+        Ok(())
+    }
+
+    pub fn save_document(
+        &mut self,
+        document: DayDocument,
+        expected: &Entry,
+        raw: &[u8],
+    ) -> Result<()> {
+        ensure!(
+            same_content(&document, expected),
+            "sync document differs from manifest"
+        );
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO days (device, day, document, applied_entry) VALUES (?, ?, ?, ?)
+             ON CONFLICT(device, day) DO UPDATE SET document = excluded.document, applied_entry = excluded.applied_entry",
+            params![expected.device.id, expected.day.to_string(), raw, serde_json::to_vec(&document.entry())?],
+        )?;
+        set_pending(&tx, &expected.device.id, expected.day, false, false)?;
+        tx.commit()?;
+        self.days.entry(expected.key()).or_default().document = Some(document);
+        Ok(())
+    }
+
+    pub fn attempt(&mut self, key: &DayKey, upload: bool) -> Result<()> {
+        let statement = if upload {
+            "INSERT INTO days (device, day, upload_attempts) VALUES (?, ?, 1)
+             ON CONFLICT(device, day) DO UPDATE SET upload_attempts = upload_attempts + 1"
+        } else {
+            "INSERT INTO days (device, day, download_attempts) VALUES (?, ?, 1)
+             ON CONFLICT(device, day) DO UPDATE SET download_attempts = download_attempts + 1"
+        };
+        self.db
+            .execute(statement, params![key.0, key.1.to_string()])?;
+        let row = self.days.entry(key.clone()).or_default();
+        if upload {
+            row.upload_attempts += 1;
+        } else {
+            row.download_attempts += 1;
+        }
+        Ok(())
+    }
+
+    pub fn mark_success(&mut self, time: f64) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO last_sync (id, time) VALUES (1, ?)
+             ON CONFLICT(id) DO UPDATE SET time = excluded.time",
+            [time],
+        )?;
+        self.last_success = Some(time);
+        Ok(())
+    }
+
+    fn observe_entry(&mut self, entry: Entry) {
+        let row = self.days.entry(entry.key()).or_default();
+        if let Some(document) = &mut row.document {
+            apply_metadata(document, &entry);
+        }
+        row.entry = Some(entry);
+    }
+}
+
+fn set_pending(
+    tx: &Transaction<'_>,
+    device_id: &str,
+    day: NaiveDate,
+    is_upload: bool,
+    pending: bool,
+) -> Result<()> {
+    let statement = if pending {
+        "INSERT OR IGNORE INTO pending (device, day, is_upload) VALUES (?, ?, ?)"
+    } else {
+        "DELETE FROM pending WHERE device = ? AND day = ? AND is_upload = ?"
+    };
+    tx.execute(statement, params![device_id, day.to_string(), is_upload])?;
+    Ok(())
+}
+
+pub(super) fn same_content(document: &DayDocument, entry: &Entry) -> bool {
+    document.revision == entry.revision
+        && document.upload.device == entry.device
+        && document.upload.day == entry.day
+        && document.upload.events.len() == entry.event_count
+        && document.upload.quota_snapshots.len() == entry.quota_count
+}
+
+fn apply_metadata(document: &mut DayDocument, entry: &Entry) {
+    if same_content(document, entry) {
+        document.upload.coverage = entry.coverage;
+        document.updated_at = entry.updated_at;
+    }
+}
+
+fn should_apply(row: Option<&CachedDay>, entry: &Entry) -> bool {
+    row.and_then(|row| row.document.as_ref())
+        .is_some_and(|document| same_content(document, entry))
+}

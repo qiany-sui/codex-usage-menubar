@@ -6,6 +6,7 @@
 #[cfg(target_os = "windows")]
 mod companion;
 mod desktop;
+mod desktop_sync;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]

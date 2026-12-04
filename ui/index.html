@@ -12,12 +12,17 @@
   <main id="content" class="overview" aria-label="Codex Usage">
     <p class="empty" role="status">正在读取本机用量…</p>
   </main>
+  <p id="panel-copy-status" class="copy-status" role="status"></p>
   <dialog id="details" aria-labelledby="detail-title">
     <header class="detail-head">
+      <button id="detail-back" type="button" class="head-back" data-action="detail-back" hidden>
+        <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5l6-6m-6 6 6 6"/></svg><span></span>
+      </button>
       <h2 id="detail-title"></h2>
-      <form method="dialog"><button type="submit" class="icon-button" aria-label="关闭" title="关闭">×</button></form>
+      <button id="detail-close" type="button" class="icon-button" data-action="detail-close" aria-label="关闭" title="关闭">×</button>
     </header>
     <div id="detail-content"></div>
+    <p id="detail-copy-status" class="copy-status" role="status"></p>
   </dialog>
 </body>
 </html>

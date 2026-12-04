@@ -249,6 +249,25 @@ impl Store {
         quota_history(&self.connection, from, to, limit_id)
     }
 
+    pub(crate) fn active_quota_history(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<Vec<QuotaSnapshot>> {
+        let mut statement = self.connection.prepare(
+            "SELECT limit_id, used_percent, window_duration_minutes, starts_at, resets_at, fetched_at
+             FROM quota_snapshots
+             WHERE is_from_session = 0 AND fetched_at >= ? AND fetched_at <= ?
+             ORDER BY fetched_at ASC;",
+        )?;
+        let mut rows = statement.query([from, to])?;
+        let mut quotas = Vec::new();
+        while let Some(row) = rows.next()? {
+            quotas.push(read_quota(row)?);
+        }
+        Ok(quotas)
+    }
+
     pub fn save_refresh_state(&mut self, state: &RefreshState) -> Result<()> {
         ensure!(valid_refresh_state(state), "invalid refresh state");
         let [account, rate_limits, official_usage, session_indexing] =
@@ -387,9 +406,22 @@ impl Store {
         official_days_before: NaiveDate,
     ) -> Result<()> {
         ensure!(
-            events_before.is_finite() && canonical_day(official_days_before),
+            canonical_day(official_days_before),
             "invalid usage prune cutoff"
         );
+        self.prune(events_before, Some(official_days_before))
+    }
+
+    pub(crate) fn prune_local_usage(&mut self, events_before: Timestamp) -> Result<()> {
+        self.prune(events_before, None)
+    }
+
+    fn prune(
+        &mut self,
+        events_before: Timestamp,
+        official_days_before: Option<NaiveDate>,
+    ) -> Result<()> {
+        ensure!(events_before.is_finite(), "invalid usage prune cutoff");
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -397,10 +429,12 @@ impl Store {
             "DELETE FROM usage_events WHERE occurred_at < ?;",
             [events_before],
         )?;
-        tx.execute(
-            "DELETE FROM official_usage_days WHERE local_day < ?;",
-            [official_days_before.to_string()],
-        )?;
+        if let Some(day) = official_days_before {
+            tx.execute(
+                "DELETE FROM official_usage_days WHERE local_day < ?;",
+                [day.to_string()],
+            )?;
+        }
         let limit_ids = {
             let mut statement = tx.prepare("SELECT DISTINCT limit_id FROM quota_snapshots;")?;
             statement

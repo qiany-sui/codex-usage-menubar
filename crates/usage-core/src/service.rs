@@ -6,6 +6,7 @@ use crate::model::{
 use crate::reconcile::{self, SnapshotInput};
 use crate::sessions::{SESSION_DIRECTORIES, SessionIndexer};
 use crate::store::Store;
+use crate::sync::{Coverage, LocalUsageData, ceil_millis, floor_millis};
 use anyhow::{Context, Result};
 use chrono::{Days, Local, TimeZone};
 use std::path::{Path, PathBuf};
@@ -36,6 +37,8 @@ pub struct UsageService {
     selected_home: Option<PathBuf>,
     profile: PathBuf,
     last_index: Option<Timestamp>,
+    scanned: Option<(PathBuf, Timestamp, Timestamp)>,
+    retained_since: Option<Timestamp>,
     next_connect: Timestamp,
     quitting: Arc<AtomicBool>,
 }
@@ -49,6 +52,8 @@ impl UsageService {
             selected_home,
             profile,
             last_index: None,
+            scanned: None,
+            retained_since: None,
             next_connect: 0.0,
             quitting: Arc::default(),
         })
@@ -94,6 +99,7 @@ impl UsageService {
         self.server = None;
         self.next_connect = 0.0;
         self.last_index = None;
+        self.scanned = None;
         Ok(())
     }
 
@@ -105,6 +111,29 @@ impl UsageService {
         self.snapshot(now, false, false)
     }
 
+    pub fn local_usage(&mut self, now: Timestamp) -> Result<LocalUsageData> {
+        let snapshot = self.current(now)?;
+        let start = self.history_start(now, snapshot.quota.as_ref())?;
+        let state = self.refresh_state()?;
+        let coverage = self.scanned.as_ref().and_then(|(home, from, to)| {
+            if self.codex_home().as_ref() != Some(home) {
+                return None;
+            }
+            let from_ms = ceil_millis(from.max(self.retained_since.unwrap_or(start)).max(start))?;
+            let to_ms = floor_millis(to.min(now))?;
+            (from_ms < to_ms).then_some(Coverage { from_ms, to_ms })
+        });
+        Ok(LocalUsageData {
+            now,
+            snapshot,
+            events: self.store.events(start, now.next_up())?,
+            quota_history: self.store.active_quota_history(start, now)?,
+            failed_sources: state.failed_sources,
+            coverage,
+            history_start: start,
+        })
+    }
+
     pub fn refresh(
         &mut self,
         reason: RefreshReason,
@@ -112,7 +141,7 @@ impl UsageService {
         mut publish: impl FnMut(UsageSnapshot),
     ) -> Result<UsageSnapshot> {
         self.ensure_running()?;
-        let mut state = self.store.refresh_state()?;
+        let mut state = self.refresh_state()?;
         let prior_count = state.consecutive_failure_count;
         let mut failed = false;
         if self
@@ -174,9 +203,6 @@ impl UsageService {
             || did_reset
             || (reason != RefreshReason::SessionsChanged
                 && due(state.last_successful_quota_refresh_at, now, quota_interval));
-        let request_usage = reason.full()
-            || (reason != RefreshReason::SessionsChanged
-                && due(state.last_successful_official_usage_refresh_at, now, 1800.0));
         if request_quota && let Some(server) = self.server.as_mut() {
             let result = server.read_quota(now);
             self.ensure_running()?;
@@ -191,25 +217,6 @@ impl UsageService {
                     }
                 }
                 _ => failure(&mut state, FailureSource::RateLimits, &mut failed),
-            }
-            self.store.save_refresh_state(&state)?;
-            if request_usage {
-                publish(self.snapshot(now, true, false)?);
-            }
-        }
-        if request_usage && let Some(server) = self.server.as_mut() {
-            let result = server.read_official_days(now);
-            self.ensure_running()?;
-            match result {
-                Ok(result) => {
-                    self.store.upsert_official_days(&result.days)?;
-                    if result.had_invalid_bucket {
-                        failure(&mut state, FailureSource::OfficialUsage, &mut failed);
-                    } else {
-                        success(&mut state, FailureSource::OfficialUsage, Some(now));
-                    }
-                }
-                Err(_) => failure(&mut state, FailureSource::OfficialUsage, &mut failed),
             }
         }
 
@@ -234,7 +241,7 @@ impl UsageService {
         let Some(last) = quotas.last() else {
             return Ok(None);
         };
-        let mut state = self.store.refresh_state()?;
+        let mut state = self.refresh_state()?;
         for quota in &quotas {
             self.store.save_quota(quota)?;
         }
@@ -265,16 +272,20 @@ impl UsageService {
         now: Timestamp,
     ) -> Result<()> {
         self.last_index = Some(now);
-        let result = self
-            .codex_home()
+        let home = self.codex_home();
+        let result = home
+            .as_ref()
             .context("Codex Home unavailable")
             .and_then(|home| {
                 self.indexer
-                    .index(&home, cutoff, &Local, &mut self.store, &self.quitting)
+                    .index(home, cutoff, &Local, &mut self.store, &self.quitting)
             });
         self.ensure_running()?;
         match result {
-            Ok(_) => success(state, FailureSource::SessionIndexing, None),
+            Ok(_) => {
+                self.scanned = home.map(|home| (home, cutoff, now));
+                success(state, FailureSource::SessionIndexing, None);
+            }
             Err(error) if error.downcast_ref::<rusqlite::Error>().is_some() => return Err(error),
             Err(_) => failure(state, FailureSource::SessionIndexing, failed),
         }
@@ -287,6 +298,12 @@ impl UsageService {
             "Codex Usage is exiting"
         );
         Ok(())
+    }
+
+    fn refresh_state(&self) -> Result<RefreshState> {
+        let mut state = self.store.refresh_state()?;
+        state.failed_sources.remove(&FailureSource::OfficialUsage);
+        Ok(state)
     }
 
     fn history_start(&self, now: Timestamp, quota: Option<&QuotaSnapshot>) -> Result<Timestamp> {
@@ -317,8 +334,10 @@ impl UsageService {
     ) -> Result<UsageSnapshot> {
         let quota = self.store.latest_quota()?;
         let start = self.history_start(now, quota.as_ref())?;
-        let events = self.store.events(start, now.next_up())?;
-        let official_days = self.store.official_days()?;
+        let mut events = self.store.events(start, now.next_up())?;
+        for event in &mut events {
+            event.local_day = local_day(event.occurred_at, &Local).unwrap_or(event.local_day);
+        }
         let mut cycles = self.store.cycles()?;
         let history = match &quota {
             Some(quota) => self.store.quota_history(start, now, &quota.limit_id)?,
@@ -338,10 +357,8 @@ impl UsageService {
                         .earliest()
                         .map_or(now - 6.0 * 86_400.0, |time| time.timestamp() as Timestamp);
                     let cutoff = cycles[0].starts_at.min(recent_start);
-                    self.store.prune_usage(
-                        cutoff,
-                        local_day(cutoff, &Local).context("invalid retention date")?,
-                    )?;
+                    self.store.prune_local_usage(cutoff)?;
+                    self.retained_since = Some(cutoff);
                 }
             }
         }
@@ -350,16 +367,15 @@ impl UsageService {
             .iter()
             .map(|quota| quota.fetched_at)
             .chain(events.iter().map(|event| event.occurred_at))
-            .chain(official_days.iter().map(|day| day.fetched_at))
             .max_by(Timestamp::total_cmp)
             .unwrap_or(now);
-        let state = self.store.refresh_state()?;
+        let state = self.refresh_state()?;
         Ok(reconcile::snapshot(
             SnapshotInput {
                 now,
                 quota: quota.as_ref(),
                 events: &events,
-                official_days: &official_days,
+                official_days: &[],
                 cycles: &cycles,
                 last_updated_at,
                 quota_history: &history,
@@ -395,9 +411,6 @@ fn success(state: &mut RefreshState, source: FailureSource, time: Option<Timesta
     if let Some(time) = time {
         match source {
             FailureSource::RateLimits => state.last_successful_quota_refresh_at = Some(time),
-            FailureSource::OfficialUsage => {
-                state.last_successful_official_usage_refresh_at = Some(time)
-            }
             _ => (),
         }
     }
@@ -406,7 +419,116 @@ fn success(state: &mut RefreshState, source: FailureSource, time: Option<Timesta
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{FileCursor, OfficialUsageDay, StoredUsageEvent, TokenBreakdown};
     use std::fs;
+
+    #[test]
+    fn history_uses_local_tokens_and_keeps_the_official_cache() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut service = UsageService::open(
+            &root.path().join("usage.sqlite"),
+            root.path().to_path_buf(),
+            None,
+        )?;
+        let now = 1_785_000_000.0;
+        let occurred_at = now - 86_400.0;
+        let day = local_day(occurred_at, &Local).unwrap();
+        service.store.insert(&[StoredUsageEvent {
+            signature: vec![0xAB; 32],
+            occurred_at,
+            local_day: day,
+            usage: TokenBreakdown {
+                input_tokens: 70,
+                cached_input_tokens: 10,
+                output_tokens: 30,
+            },
+            model: Some("first-model".into()),
+        }])?;
+        service.store.upsert_official_days(&[OfficialUsageDay {
+            day,
+            tokens: 9000,
+            fetched_at: now,
+        }])?;
+        let snapshot = service.current(now)?;
+        let past = snapshot
+            .recent_days
+            .iter()
+            .find(|row| row.day == day)
+            .unwrap();
+        assert_eq!(past.displayed_tokens, 100);
+        assert_eq!(service.store.official_days()?[0].tokens, 9000);
+        Ok(())
+    }
+
+    #[test]
+    fn sync_export_uses_scan_watermark_and_uncorrected_active_quota() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("codex");
+        let sessions = home.join("sessions");
+        fs::create_dir_all(&sessions)?;
+        fs::write(
+            sessions.join("fixture.jsonl"),
+            include_str!("../tests/fixtures/session-repeated-token-count.jsonl"),
+        )?;
+        let start = 1_792_598_400.0;
+        let scanned_at = start + 16.0 * 86_400.0;
+        let mut service = UsageService::open(
+            &root.path().join("usage.sqlite"),
+            root.path().to_path_buf(),
+            Some(home.clone()),
+        )?;
+        let quota = QuotaSnapshot {
+            limit_id: "codex".into(),
+            used_percent: 18.0,
+            window_duration_minutes: 10_080,
+            starts_at: scanned_at - 3000.0,
+            resets_at: scanned_at + 601_800.0,
+            fetched_at: scanned_at - 600.0,
+        };
+        let hint = QuotaSnapshot {
+            used_percent: 22.0,
+            fetched_at: scanned_at - 300.0,
+            ..quota.clone()
+        };
+        service.store.save_quota(&quota)?;
+        service.store.ingest(
+            &[],
+            &[hint],
+            &FileCursor {
+                path_hash: vec![0x41; 32],
+                device_id: 0,
+                inode: 0,
+                committed_offset: 0,
+                previous_total: None,
+                model: None,
+            },
+        )?;
+        assert_eq!(service.local_usage(scanned_at)?.coverage, None);
+        let mut state = RefreshState::default();
+        let mut failed = false;
+        service.index(&mut state, &mut failed, start, scanned_at)?;
+        assert!(!failed);
+        let now = scanned_at + 60.0;
+        let exported = service.local_usage(now)?;
+        assert_eq!(
+            exported.coverage,
+            Some(Coverage {
+                from_ms: (start * 1000.0) as i64,
+                to_ms: (scanned_at * 1000.0) as i64,
+            })
+        );
+        assert!(
+            !exported.events.is_empty(),
+            "the real JSONL fixture was indexed"
+        );
+        assert_eq!(exported.quota_history, [quota]);
+
+        service.quitting.store(true, Ordering::Release);
+        assert!(service.index(&mut state, &mut failed, start, now).is_err());
+        service.quitting.store(false, Ordering::Release);
+        assert_eq!(service.local_usage(now)?.coverage, exported.coverage);
+        Ok(())
+    }
 
     #[test]
     fn missing_saved_home_is_not_passed_to_codex() -> Result<()> {

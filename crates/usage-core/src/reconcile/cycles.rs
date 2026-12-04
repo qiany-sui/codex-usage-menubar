@@ -11,11 +11,21 @@ pub fn update_cycles(
     quota_history: &[QuotaSnapshot],
 ) -> Vec<QuotaCycle> {
     let reset_starts = observed_reset_starts(quota, quota_history);
-    let quota_start = corrected_start(quota.starts_at, &reset_starts);
-    let mut cycles = normalize(existing, &reset_starts);
+    let mut cycles = cycle_boundaries(existing, quota, &reset_starts);
+    recalculate_cycle_usage(&mut cycles, events);
+    cycles
+}
+
+fn cycle_boundaries(
+    existing: &[QuotaCycle],
+    quota: &QuotaSnapshot,
+    reset_starts: &HashMap<u64, Timestamp>,
+) -> Vec<QuotaCycle> {
+    let quota_start = corrected_start(quota.starts_at, reset_starts);
+    let mut cycles = normalize(existing, reset_starts);
 
     if let Some(current) = cycles.last_mut() {
-        if same_reset(current.starts_at, quota_start, &reset_starts) {
+        if same_reset(current.starts_at, quota_start, reset_starts) {
             current.ends_at = quota.resets_at;
             current.boundary_is_estimated = false;
         } else if quota_start > current.starts_at {
@@ -40,13 +50,33 @@ pub fn update_cycles(
     }
 
     cycles.drain(..cycles.len().saturating_sub(max_cycles));
-    for cycle in &mut cycles {
+    cycles
+}
+
+pub(crate) fn recalculate_cycle_usage(cycles: &mut [QuotaCycle], events: &[StoredUsageEvent]) {
+    for cycle in cycles {
         cycle.usage = cycle_events(cycle, events).fold(Default::default(), |usage, event| {
             usage.saturating_add(event.usage)
         });
         cycle.displayed_tokens = cycle.usage.total();
     }
-    cycles
+}
+
+pub(crate) fn shared_cycles(quota: &QuotaSnapshot, history: &[QuotaSnapshot]) -> Vec<QuotaCycle> {
+    let starts = observed_reset_starts(quota, history);
+    let mut observed: Vec<QuotaCycle> = Vec::new();
+    for reading in history
+        .iter()
+        .filter(|reading| reading.limit_id == quota.limit_id)
+    {
+        let start = corrected_start(reading.starts_at, &starts);
+        match observed.last_mut() {
+            Some(current) if current.starts_at == start => current.ends_at = reading.resets_at,
+            Some(current) if current.starts_at > start => {}
+            _ => observed.push(empty_cycle(start, reading.resets_at, false)),
+        }
+    }
+    cycle_boundaries(&observed, quota, &starts)
 }
 
 pub(super) fn observed_reset_starts(
