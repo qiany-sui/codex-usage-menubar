@@ -10,16 +10,38 @@
 </head>
 <body>
   <main id="content" class="overview" aria-label="Codex Usage">
-    <p class="empty" role="status">正在读取本机用量…</p>
+    <header class="dashboard-header">
+      <span class="terminal" aria-hidden="true">&gt;_</span>
+      <h1>Codex Usage</h1>
+      <p id="panel-status" class="panel-status busy" role="status" title="正在读取用量…"><span>正在读取用量…</span></p>
+      <div class="top-actions">
+        <button type="button" class="icon-button refreshing" data-action="refresh" aria-label="刷新用量" title="刷新用量" disabled>
+          <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0-.6 6M20 4v6h-6"/></svg>
+        </button>
+        <button type="button" class="icon-button" data-action="settings" aria-label="设置" title="设置">
+          <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.6 3-.8 2.4-2 .9-2.3-.6-1.6 2.7 1.7 1.8v2.5l-1.7 1.8 1.6 2.7 2.3-.6 2 .9.8 2.4h3.2l.8-2.4 2-.9 2.3.6 1.6-2.7-1.7-1.8v-2.5l1.7-1.8-1.6-2.7-2.3.6-2-.9-.8-2.4Z"/><circle cx="11.2" cy="11.5" r="3"/></svg>
+        </button>
+      </div>
+    </header>
+    <nav class="segments-nav" aria-label="用量页面">
+      <button type="button" data-view="overview" aria-current="page">概览</button>
+      <button type="button" data-view="trend">最近 7 天</button>
+      <button type="button" data-view="history">历史周期</button>
+    </nav>
+    <div id="panel-page">
+      <p class="empty" role="status">正在读取本机用量…</p>
+    </div>
   </main>
   <p id="panel-copy-status" class="copy-status" role="status"></p>
   <dialog id="details" aria-labelledby="detail-title">
     <header class="detail-head">
       <button id="detail-back" type="button" class="head-back" data-action="detail-back" hidden>
-        <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5l6-6m-6 6 6 6"/></svg><span></span>
+        <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg><span></span>
       </button>
       <h2 id="detail-title"></h2>
-      <button id="detail-close" type="button" class="icon-button" data-action="detail-close" aria-label="关闭" title="关闭">×</button>
+      <button id="detail-close" type="button" class="icon-button" data-action="detail-close" aria-label="关闭" title="关闭">
+        <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
     </header>
     <div id="detail-content"></div>
     <p id="detail-copy-status" class="copy-status" role="status"></p>

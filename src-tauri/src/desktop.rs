@@ -309,7 +309,7 @@ fn hide_panel(window: &WebviewWindow) {
 #[tauri::command]
 fn resize_usage_panel(window: WebviewWindow, has_model_rows: bool, has_device_rows: bool) {
     let height = if has_device_rows {
-        526.0
+        564.0
     } else if has_model_rows {
         466.0
     } else {

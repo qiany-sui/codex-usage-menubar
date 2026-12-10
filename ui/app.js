@@ -1,6 +1,11 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const content = document.querySelector("#content");
+const panelPage = document.querySelector("#panel-page");
+const panelStatus = document.querySelector("#panel-status");
+const statusText = panelStatus.querySelector("span");
+const refreshButton = content.querySelector('[data-action="refresh"]');
+const viewButtons = content.querySelectorAll("[data-view]");
 const dialog = document.querySelector("#details");
 const detailHeading = document.querySelector("#detail-title");
 const detailBody = document.querySelector("#detail-content");
@@ -13,11 +18,13 @@ const date = new Intl.DateTimeFormat("zh-CN", {
 const fullDate = new Intl.DateTimeFormat("zh-CN", {
   year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
 });
+const clockTime = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 const status = {
   localLive: "本机统计",
   stale: "数据可能已过期", unavailable: "暂无数据",
 };
-const styles = { aurora: "极光卡片", orbit: "环形仪表" };
+const styles = { aurora: "原生卡片", orbit: "圆弧仪表" };
+const themes = { system: "跟随系统", light: "浅色", dark: "深色" };
 const pageLabels = { overview: "概览", trend: "最近 7 天", history: "历史周期" };
 const recordNotes = {
   incomplete: ["记录不完整", "部分时段采样缺失，仅显示已记录的额度消耗。"],
@@ -25,12 +32,11 @@ const recordNotes = {
   partial: ["部分记录", "只记录了部分时段，显示的用量可能少于实际值。"],
 };
 const iconPaths = {
-  settings: '<path d="m9.6 3-.8 2.4-2 .9-2.3-.6-1.6 2.7 1.7 1.8v2.5l-1.7 1.8 1.6 2.7 2.3-.6 2 .9.8 2.4h3.2l.8-2.4 2-.9 2.3.6 1.6-2.7-1.7-1.8v-2.5l1.7-1.8-1.6-2.7-2.3.6-2-.9-.8-2.4Z"/><circle cx="11.2" cy="11.5" r="3"/>',
-  refresh: '<path d="M20 10a8 8 0 1 0-.6 6M20 4v6h-6"/>',
-  trend: '<path d="M4 4v16h16M8 16v-4m4 4V8m4 8v-6"/>',
-  history: '<circle cx="12" cy="12" r="8.5"/><path d="M12 6.5V12h5"/>',
-  aurora: '<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M7 15v-3m5 3V9m5 6v-4"/>',
-  orbit: '<circle cx="12" cy="12" r="8" opacity=".4"/><path d="M12 4a8 8 0 0 1 8 8"/>',
+  laptop: '<rect x="4" y="5" width="16" height="11" rx="2"/><path d="M2 19h20"/>',
+  monitor: '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4m-4 0h8"/>',
+  cloud: '<path d="M7 18h11a4 4 0 1 0-.6-8 6 6 0 0 0-11.6 2.1A3 3 0 0 0 7 18Z"/>',
+  folder: '<path d="M3 8a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
+  check: '<path d="m5 12 4 4L19 6"/>',
   copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 5a1 1 0 0 0-1-1H6a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1"/>',
   eye: '<path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12Z"/><circle cx="12" cy="12" r="2.5"/>',
   eyeOff: '<path d="m3 3 18 18M10 6a11 11 0 0 1 2 0c6.5 0 10 6 10 6a13 13 0 0 1-3 3.3M15 17.6a9 9 0 0 1-3 .4C5.5 18 2 12 2 12a14 14 0 0 1 4-4.1"/>',
@@ -42,8 +48,10 @@ let selection = null;
 let hasModelRows = false;
 let hasDeviceRows = false;
 let panelMarkup;
+let renderedView;
 let detailMarkup;
 let detailOpener;
+let usedPointer = false;
 let pinnedHelp;
 let copyFeedback;
 let refreshRequest;
@@ -55,7 +63,7 @@ let autoHideQueue = Promise.resolve();
 let resizeObserver;
 
 const configured = () => Boolean(state.sync?.configured);
-const totalsAvailable = () => !configured() || state.combinedAvailable;
+const totalsAvailable = () => !configured() || Boolean(state.combinedAvailable);
 const totalStatus = (value) => configured() ? "已记录用量" : status[value] ?? "已记录用量";
 const unavailable = () => state.sync?.awaitingFirstManifest ? "仅本机，待首次同步" : "合计暂不可用";
 
@@ -96,9 +104,9 @@ function percentage(value) {
   return `${Number(value.toFixed(1))}%`;
 }
 
-const time = (value, full = false) => {
+const time = (value, format = date) => {
   const local = new Date(value * 1000);
-  return Number.isFinite(local.getTime()) ? (full ? fullDate : date).format(local) : "—";
+  return Number.isFinite(local.getTime()) ? format.format(local) : "—";
 };
 const shortDay = (value) => value.slice(5).split("-").map(Number).join("/");
 const shortDate = (value) => {
@@ -106,7 +114,8 @@ const shortDate = (value) => {
   return Number.isFinite(local.getTime()) ? `${local.getMonth() + 1}/${local.getDate()}` : "—";
 };
 const clampPercent = (value) => Math.max(0, Math.min(100, value));
-const remainingQuota = (quota) => Number.isFinite(quota?.usedPercent) ? clampPercent(100 - quota.usedPercent) : 0;
+const shareOf = (value, total) => total > 0 ? 100 * value / total : null;
+const remainingQuota = (quota) => Number.isFinite(quota?.usedPercent) ? clampPercent(100 - quota.usedPercent) : null;
 const cycles = (snapshot) => [snapshot.currentCycle, ...snapshot.cycleHistory].filter(Boolean);
 const findDay = (snapshot, key) => [snapshot.today, ...snapshot.recentDays].find((entry) => entry.day === key);
 const findCycle = (snapshot, key) => cycles(snapshot).find((entry) => entry.startsAt === Number(key));
@@ -142,36 +151,60 @@ function deviceReading(entry, interval, tokens) {
   return { note, visible: tokens != null && (tokens > 0 || !note) };
 }
 
-function deviceRows(kind, key, interval) {
+function progressBar(value, className = "") {
+  return `<span class="progress-track${className ? " " + className : ""}" aria-hidden="true"><i data-progress="${clampPercent(value)}"></i></span>`;
+}
+
+function deviceTiles(kind, key, interval, total) {
   return devices().map((entry) => {
     const record = kind === "day" ? findDay(entry.snapshot, key) : findCycle(entry.snapshot, key);
     const tokens = record?.displayedTokens;
     const { note, visible } = deviceReading(entry, interval, tokens);
-    const platform = entry.device.platform === "macos" ? "macOS" : "Windows";
+    const mac = entry.device.platform === "macos";
     const activity = !entry.isLocal && entry.updatedAt != null ? ` · 服务端更新 ${time(entry.updatedAt)}` : "";
-    return `<div class="device-row openable-row"><button type="button" class="device-description row-open"
-      data-${kind}="${escape(key)}" data-device="${escape(entry.device.id)}">
-      <span class="device-name" title="${escape(entry.device.name)}">${escape(entry.device.name)}</span>
-      <small>${platform}${entry.isLocal ? '<span class="local-badge">本机</span>' : ""}${activity}</small></button>
+    const name = escape(entry.device.name);
+    const share = visible ? shareOf(tokens, total) : null;
+    return `<div class="device-tile openable-row">
+      <button type="button" class="device-description row-open" data-${kind}="${escape(key)}" data-device="${escape(entry.device.id)}">
+        <span class="device-icon" title="${mac ? "macOS" : "Windows"}${activity}">${icon(mac ? "laptop" : "monitor")}</span>
+        <span class="device-name" title="${name}">${name}</span>
+        ${entry.isLocal ? '<span class="local-badge" title="本机" role="img" aria-label="本机"></span>' : ""}
+        <i class="chevron" aria-hidden="true"></i>
+      </button>
       <div class="device-reading">${visible ? tokenButton(tokens) : ""}
-        ${note === "部分记录" ? recordHelp("partial") : note || !visible ? `<small>${note || "记录不足"}</small>` : ""}</div>
-      <i class="chevron" aria-hidden="true"></i></div>`;
+        ${note === "部分记录" ? recordHelp("partial") : note || !visible ? `<small>${note || "记录不足"}</small>` :
+          share != null ? `<small title="占已记录合计">${escape(percentage(share))}</small>` : ""}</div>
+      ${progressBar(share ?? 0, "device-progress")}
+    </div>`;
   }).join("");
 }
 
 function syncStatus() {
   const { configured: enabled, syncing, lastSuccessAt, error, pendingDays } = state.sync ?? {};
-  const parts = [];
-  if (syncing) parts.push("正在同步…");
-  if (error) parts.push(error);
-  if (lastSuccessAt != null) parts.push(`${error ? "缓存数据 · " : ""}上次同步 ${time(lastSuccessAt, true)}`);
-  if (pendingDays > 0) parts.push(`${pendingDays} 天待同步`);
-  if (!parts.length && enabled) parts.push("等待首次同步");
-  return parts.length ? `<p class="sync-status${error ? " warning" : ""}" role="status">${parts.map(escape).join("<br>")}</p>` : "";
+  if (!enabled) return "";
+  const last = lastSuccessAt != null ? `上次同步 ${time(lastSuccessAt)}` : "";
+  const pending = pendingDays > 0 ? `${pendingDays} 天待同步` : "";
+  const primary = error ? "同步异常" : syncing ? "正在同步…" : pending || last || "等待首次同步";
+  const summary = last && primary !== last ? `${primary} · ${last}` : primary;
+  const description = [summary, error, pending !== primary && pending].filter(Boolean).join(" · ");
+  return `<span class="sync-status${error ? " warning" : ""}" role="status" title="${escape(description)}">
+    ${icon("cloud")}<span>${escape(summary)}</span>
+  </span>`;
 }
 
 function duplicateNotice(tokens) {
-  return tokens > 0 ? `<p class="sync-status">重复记录已去重，设备分项相加比合计多 ${number.format(tokens)} Token。</p>` : "";
+  if (!(tokens > 0)) return "";
+  const message = `重复记录已去重，设备分项相加比合计多 ${number.format(tokens)} Token。`;
+  return `<p class="duplicate-note" title="${message}">${message}</p>`;
+}
+
+function deviceSection(title, kind, key, interval, total, duplicateTokens) {
+  if (!configured() || !devices().length) return "";
+  return `<section class="device-section">
+    <div class="section-heading"><h3>${title}</h3>${syncStatus()}</div>
+    <div class="device-grid">${deviceTiles(kind, key, interval, total)}</div>
+    ${duplicateNotice(duplicateTokens)}
+  </section>`;
 }
 
 function duplicatesFor(kind, record) {
@@ -206,72 +239,105 @@ function quotaPace(quota, clock, remaining) {
   return { remainingTime: 100 - elapsed, hint };
 }
 
-function usageMetrics(usage) {
+function tokenComposition(usage) {
+  const cached = Math.max(0, Math.min(usage.inputTokens, usage.cachedInputTokens));
+  const amounts = [cached, usage.inputTokens - cached, usage.outputTokens];
+  const labels = ["其中缓存", "非缓存输入", "输出"];
+  const total = usage.inputTokens + usage.outputTokens;
+  const shares = amounts.map((value) => shareOf(value, total) ?? 0);
+  const description = labels.map((label, index) => `${label} ${percentage(shares[index])}`).join(" · ");
+  return `<div class="token-composition" role="img" aria-label="${escape(description)}" title="${escape(description)}">
+    ${shares.map((share) => `<i data-progress="${clampPercent(share)}"></i>`).join("")}
+  </div>`;
+}
+
+function usageMetrics(usage, withComposition = false) {
   const values = [["输入", usage.inputTokens], ["其中缓存", usage.cachedInputTokens], ["输出", usage.outputTokens]];
   const hitRate = usage.inputTokens > 0 ? percentage(100 * (usage.cachedInputTokens / usage.inputTokens)) : "";
-  return `<div class="metrics">${values.map(([label, value], index) => `
-    <div class="metric"><div class="metric-label">${label}${index === 1 && hitRate ? `<span class="hit-rate" title="缓存命中率">${escape(hitRate)}</span>` : ""}</div>
+  return `${withComposition ? tokenComposition(usage) : ""}<div class="metrics">${values.map(([label, value], index) => `
+    <div class="metric"><div class="metric-label"><i aria-hidden="true"></i>${label}${index === 1 && hitRate ? `<span class="hit-rate" title="缓存命中率">${escape(hitRate)}</span>` : ""}</div>
       ${tokenButton(value, { className: index === 1 ? "copy-cache" : "" })}</div>`).join("")}</div>`;
 }
 
 function models(usage, collapsible) {
   if (!usage?.length) return "";
-  const list = `<div class="model-list">${usage.map((entry) => `
-    <details name="${collapsible ? "overview" : "detail"}-model" data-disclosure="model:${escape(entry.model ?? "")}">
-      <summary><span>${escape(entry.model ?? "未知模型")}</span>
-        <strong>${compact(entry.usage.inputTokens + entry.usage.outputTokens)}</strong><i class="chevron" aria-hidden="true"></i></summary>
+  const modelTokens = usage.map((entry) => entry.usage.inputTokens + entry.usage.outputTokens);
+  const total = modelTokens.reduce((sum, tokens) => sum + tokens, 0);
+  const list = `<div class="model-list">${usage.map((entry, index) => {
+    const share = shareOf(modelTokens[index], total);
+    const name = escape(entry.model ?? "未知模型");
+    return `<details name="${collapsible ? "overview" : "detail"}-model" data-disclosure="model:${escape(entry.model ?? "")}">
+      <summary><span class="model-name" title="${name}">${name}</span>
+        ${share == null ? "" : progressBar(share, "model-progress")}
+        <small class="model-share">${escape(percentage(share))}</small><strong>${compact(modelTokens[index])}</strong>
+        <i class="chevron" aria-hidden="true"></i></summary>
       ${usageMetrics(entry.usage)}
-    </details>`).join("")}</div>`;
+    </details>`;
+  }).join("")}</div>`;
   return collapsible ? `<details class="models" data-disclosure="models"><summary>按模型<i class="chevron" aria-hidden="true"></i></summary>${list}</details>` : list;
 }
 
-function dashboardHeader(snapshot) {
+function updateDashboardHeader(snapshot, clock) {
   const quota = snapshot?.quota;
-  const stale = quota && Math.abs(Date.now() / 1000 - quota.fetchedAt) > 600;
+  const stale = quota && (clock >= quota.resetsAt || Math.abs(clock - quota.fetchedAt) > 600);
   const warning = stale ? "额度为上次记录" : snapshot?.quotaRefreshFailed ? "暂时无法获取额度"
-    : snapshot?.status === "stale" ? "部分用量未能更新" : "";
-  const refreshing = state.refreshing || refreshRequest;
-  const busy = refreshing || state.sync?.syncing;
-  const subtitle = refreshFeedback?.text || (refreshing ? "正在刷新…" : warning || (configured() ? "设备用量" : "本机用量"));
-  return `<header class="dashboard-header">
-    <span class="terminal" aria-hidden="true">&gt;_</span>
-    <div><h1>Codex Usage</h1>
-      <p class="subtitle${(refreshFeedback ? refreshFeedback.warning : warning && !refreshing) ? " warning" : ""}" role="status">${subtitle}</p></div>
-    <div class="top-actions">
-      <button type="button" class="icon-button" data-action="settings" aria-label="设置" title="设置">${icon("settings")}</button>
-      <button type="button" class="icon-button${busy ? " refreshing" : ""}" data-action="refresh" aria-label="刷新用量" title="刷新用量" ${busy ? "disabled" : ""}>${icon("refresh")}</button>
-    </div>
-  </header>`;
+    : snapshot?.status === "stale" ? "部分用量未能更新" : !snapshot && !state.refreshing ? "暂无数据" : "";
+  const refreshing = Boolean(state.refreshing || refreshRequest);
+  const busy = Boolean(refreshing || state.sync?.syncing);
+  const label = refreshing ? "正在刷新…" : refreshFeedback?.text ?? (warning || (configured() ? "多设备用量" : "本机用量"));
+  if (statusText.textContent !== label) {
+    statusText.textContent = label;
+    panelStatus.title = label;
+  }
+  panelStatus.classList.toggle("warning", !refreshing && Boolean(refreshFeedback?.warning ?? warning));
+  panelStatus.classList.toggle("busy", refreshing);
+  refreshButton.classList.toggle("refreshing", busy);
+  refreshButton.disabled = busy;
 }
 
-function quotaCard(quota) {
-  const remaining = remainingQuota(quota);
-  const clock = Date.now() / 1000;
-  const hasQuota = Number.isFinite(quota?.usedPercent);
+function quotaArc(remaining, pace) {
+  const path = 'd="M18.493 72.5 A41 41 0 1 1 89.507 72.5" pathLength="100" stroke-linecap="round"';
+  const angle = (150 + 2.4 * (pace?.remainingTime ?? 0)) * Math.PI / 180;
+  return `<svg class="quota-arc" viewBox="0 0 108 100" aria-hidden="true">
+    <path class="arc-track" ${path}/>
+    ${remaining > 0 ? `<path class="arc-fill" ${path} stroke-dasharray="${remaining} 100"/>` : ""}
+    ${pace ? `<circle class="pace-dot" r="3.5" cx="${(54 + 41 * Math.cos(angle)).toFixed(3)}"
+      cy="${(52 + 41 * Math.sin(angle)).toFixed(3)}" data-pace="${pace.remainingTime.toFixed(1)}"/>` : ""}
+  </svg>`;
+}
+
+function paceBadge(remaining, pace) {
+  if (!pace) return "";
+  if (pace.remainingTime <= 0) return '<span class="pace-badge warning">等待新额度</span>';
+  const difference = remaining - pace.remainingTime;
+  const ahead = difference >= 5;
+  const behind = difference < -5;
+  const label = ahead ? `节奏宽裕 +${Math.round(difference)}%`
+    : behind ? `消耗偏快 -${Math.round(-difference)}%` : "节奏均衡";
+  return `<span class="pace-badge${ahead ? " ahead" : behind ? " warning" : ""}">${escape(label)}</span>`;
+}
+
+function quotaCard(quota, { clock, remaining, pace }) {
+  const hasQuota = remaining != null;
   const hasReset = Number.isFinite(quota?.resetsAt);
-  const pace = hasQuota && quotaPace(quota, clock, remaining);
   const amount = hasQuota ? `${Math.round(remaining)}<small>%</small>` : "—";
   const reset = `<div class="reset"><strong>${countdown(quota?.resetsAt, clock)}</strong>
     <small>${hasReset ? time(quota.resetsAt) : "等待官方数据"}</small></div>`;
   const used = `<p class="used">${hasQuota ? `已使用 ${Math.round(100 - remaining)}%` : "暂无额度数据"}</p>`;
   const pacingNote = pace ? `<p class="pacing-note"><b>时间剩余 ${Math.round(pace.remainingTime)}%</b>${pace.hint ?
     `<span class="pace-divider" aria-hidden="true"> · </span><span class="pace-hint">${pace.hint}</span>` : ""}</p>` : "";
-  const marker = pace ? `<i class="time-marker" data-pace="${pace.remainingTime.toFixed(1)}" aria-hidden="true"></i>` : "";
-  if (style === "orbit") {
-    return `<section class="quota-orbit">
-      <div class="ring" data-progress="${remaining}"><div><p class="amount">${amount}</p><small>剩余额度</small></div>${marker}</div>
-      <div><h2>周额度剩余</h2>${reset}${used}${pacingNote}</div>
-    </section>`;
-  }
-  const segments = Array.from({ length: 25 }, (_, index) =>
-    `<span><i data-progress="${clampPercent(remaining * 25 - index * 100)}"></i></span>`).join("");
+  const amountLabel = `<p class="amount">${amount}</p>`;
   return `<section class="card quota-card">
-    <div class="quota-heading">
-      <div><h2>周额度剩余</h2><p class="amount">${amount}</p></div>
-      ${reset}
-    </div>
-    <div class="segments" aria-hidden="true">${segments}${marker}</div>
-    <div class="quota-caption">${pacingNote}${used}</div>
+    <div class="section-heading"><h2>本周剩余额度</h2>${paceBadge(remaining, pace)}</div>
+    ${style === "orbit" ? `<div class="quota-orbit">
+      <div class="quota-dial">${quotaArc(remaining, pace)}${amountLabel}</div>
+      <div class="orbit-reading">${reset}${used}${pacingNote}</div>
+    </div>` : `<div class="quota-amount">${amountLabel}${reset}</div>
+      <div class="quota-track" aria-hidden="true">
+        <i class="quota-fill" data-progress="${remaining ?? 0}"></i>
+        ${pace ? `<i class="time-marker" data-pace="${pace.remainingTime.toFixed(1)}"></i>` : ""}
+      </div>
+      <div class="quota-caption">${pacingNote}${used}</div>`}
   </section>`;
 }
 
@@ -289,118 +355,130 @@ function dayQuota(day) {
 
 function cycleSummary(cycle) {
   const visible = totalsAvailable();
-  const title = configured() ? "当前周期已记录 Token" : "本机当前周期 Token";
   const source = visible ? cycle ? totalStatus(cycle.status) : "暂无数据" : unavailable();
-  return `<section class="cycle-summary">
-    <div class="cycle-summary-content${cycle ? " has-jump openable-row" : ""}">
-      ${cycle ? `<button type="button" class="cycle-open row-open" data-cycle="${escape(cycle.startsAt)}">
-        <span>${title}</span><small>${source}</small></button>` : `<div><h2>${title}</h2><small>${source}</small></div>`}
-      <div class="cycle-reading">${cycle && visible ? tokenButton(cycle.displayedTokens) : "<strong>—</strong>"}
-        <small>额度已用 ${escape(percentage(cycle?.quotaUsedPercent))}</small></div>
-      ${cycle ? '<span class="jump-chevron" aria-hidden="true">›</span>' : ""}
-    </div>
+  const label = `<span>当前周期累计</span><small${visible ? "" : ' class="warning"'}>${source}</small>`;
+  return `<section class="card current-cycle${cycle ? " openable-row" : ""}">
+    ${cycle ? `<button type="button" class="cycle-open row-open" data-cycle="${escape(cycle.startsAt)}">${label}</button>`
+      : `<div class="cycle-open">${label}</div>`}
+    ${cycle && visible ? tokenButton(cycle.displayedTokens) : "<strong>—</strong>"}
+    <small>额度已用 ${escape(percentage(cycle?.quotaUsedPercent))}</small>
+    ${cycle ? '<i class="chevron" aria-hidden="true"></i>' : ""}
   </section>`;
 }
 
-function overview(snapshot) {
+function overview(snapshot, quotaPresentation) {
   const footer = `<footer class="footer">
-    <span>${snapshot?.quota ? "额度更新于 " + time(snapshot.quota.fetchedAt) : "等待官方额度"}</span>
+    <span${snapshot?.quota ? ` title="${time(snapshot.quota.fetchedAt, fullDate)}"` : ""}>${snapshot?.quota ?
+      "额度更新于 " + time(snapshot.quota.fetchedAt, clockTime) : "等待官方额度"}</span>
     ${exitTimer ? `<div class="confirm-exit"><button type="button" data-action="exit-cancel">取消</button>
       <button type="button" class="affirm-exit" data-action="exit">确认退出？</button></div>`
       : '<button type="button" data-action="exit" aria-label="退出 Codex Usage">退出</button>'}
   </footer>`;
   if (!snapshot) {
     const loading = state.refreshing ? "正在读取本机用量…" : state.message || "暂时没有可显示的用量数据";
-    return `${dashboardHeader(null)}<p class="empty" role="status">${escape(loading)}</p>${footer}`;
+    return `<p class="empty" role="status">${escape(loading)}</p>${footer}`;
   }
   const { today, currentCycle, quota } = snapshot;
   const visible = totalsAvailable();
   const hasModels = visible && Boolean(today.modelUsage?.length);
-  const separateCycle = hasModels || configured() || style === "orbit";
-  return `${dashboardHeader(snapshot)}
-    <div class="scroll-region"><div class="overview-scroll" data-scroll><div class="overview-items">
+  return `<div class="scroll-region"><div class="overview-scroll" data-scroll><div class="overview-items">
       ${state.message ? `<p class="notice" role="status">${escape(state.message)}
         ${state.message.startsWith("未找到 Codex Home") ? '<button type="button" data-action="choose">重新选择</button>' : ""}</p>` : ""}
-      ${quotaCard(quota)}
+      ${quotaCard(quota, quotaPresentation)}
       <section class="card today">
         <div class="today-heading">
           <div><h2>${configured() ? "今日已记录合计" : "本机今日 Token"}</h2>
             ${visible ? tokenButton(today.displayedTokens, { className: "today-value" })
               : `<p class="total-unavailable" role="status">${unavailable()}</p>`}</div>
-          <button class="today-quota has-jump" type="button" data-day="${escape(today.day)}">
-            <span>当日额度消耗</span>${dayQuota(today)}<span class="jump-chevron" aria-hidden="true">›</span>
+          <button class="today-quota" type="button" data-day="${escape(today.day)}">
+            <span class="today-quota-label">当日额度消耗<i class="chevron" aria-hidden="true"></i></span>${dayQuota(today)}
           </button>
         </div>
-        ${visible ? usageMetrics(today.localUsage) : ""}
+        ${visible ? usageMetrics(today.localUsage, true) : ""}
         ${hasModels ? models(today.modelUsage, true) : ""}
-        ${configured() && devices().length ? `<section class="device-list" aria-label="今日设备用量">${deviceRows("day", today.day, dayInterval(today.day))}</section>` : ""}
-        ${syncStatus()}${visible ? duplicateNotice(state.duplicateTokens) : ""}
-        ${!separateCycle ? cycleSummary(currentCycle) : ""}
       </section>
-      ${separateCycle ? `<div class="card current-cycle">${cycleSummary(currentCycle)}</div>` : ""}
+      ${deviceSection("同步设备", "day", today.day, dayInterval(today.day), visible ? today.displayedTokens : null, visible ? state.duplicateTokens : 0)}
+      ${cycleSummary(currentCycle)}
     </div></div><div class="scroll-fade" aria-hidden="true" hidden></div></div>
-    <nav class="navigation" aria-label="用量页面">
-      <button type="button" data-view="trend">${icon("trend")}最近 7 天<i class="chevron" aria-hidden="true"></i></button>
-      <button type="button" data-view="history">${icon("history")}历史周期<i class="chevron" aria-hidden="true"></i></button>
-    </nav>
     ${footer}`;
-}
-
-function subpageHeader(title, summary) {
-  return `<header class="subpage-header">
-    <button type="button" class="icon-button back" data-view="overview" aria-label="返回概览" title="返回概览"><i class="chevron" aria-hidden="true"></i></button>
-    <h1>${title}</h1><span${refreshFeedback?.warning ? ' class="warning"' : ""} role="status">${refreshFeedback?.text ?? (refreshRequest ? "正在刷新…" : summary)}</span>
-  </header>`;
 }
 
 function trend({ today, recentDays }) {
   const days = recentDays;
+  if (!days.length) return '<p class="empty">暂无趋势数据</p>';
   const visible = totalsAvailable();
   const largest = visible ? Math.max(1, ...days.map((day) => day.displayedTokens)) : 1;
   const total = visible ? days.reduce((sum, day) => sum + day.displayedTokens, 0) : 0;
   const active = selection?.highlightedDay;
-  return `${subpageHeader("最近 7 天", days.length ? `${shortDay(days[0].day)} – ${shortDay(days.at(-1).day)}` : "")}
-    ${days.length ? `
-      <section class="trend-summary">${visible ? `<span>${configured() ? "已记录合计" : "本机合计"} ${tokenButton(total)}</span><span>日均 <b>${compact(Math.trunc(total / days.length))}</b></span>` : `<span class="warning">${unavailable()}</span>`}</section>
-      <div class="table-label day-columns"><span>日期</span><span>${configured() ? "已记录 Token" : "本机 Token"}</span><span>额度消耗 <button type="button" data-action="explanation" aria-label="额度消耗说明" title="额度消耗说明">ⓘ</button></span></div>
-      <div class="rows" data-scroll>${[...days].reverse().map((day) => {
+  return `<div class="page-scroll" data-scroll>
+    <section class="card trend-summary">
+      ${visible ? `<div class="section-heading">
+        <div><h2>${configured() ? "7 天已记录合计" : "7 天本机合计"}</h2>${tokenButton(total, { className: "today-value" })}</div>
+        <div class="trend-average"><small>日均 Token</small><strong>${compact(Math.trunc(total / days.length))}</strong></div>
+      </div>
+      <div class="trend-chart" role="group" aria-label="最近 7 天 Token">
+        ${days.map((day) => {
+          const label = `${day.day === today.day ? "今天" : shortDay(day.day)} · ${number.format(day.displayedTokens)} Token`;
+          return `<div class="trend-column${day.day === today.day ? " is-today" : ""}" title="${escape(label)}" role="img" aria-label="${escape(label)}">
+            <span class="trend-bar" aria-hidden="true"><i data-progress="${clampPercent(shareOf(day.displayedTokens, largest))}"></i></span>
+            <small aria-hidden="true">${escape(shortDay(day.day))}</small>
+          </div>`;
+        }).join("")}
+      </div>` : `<p class="total-unavailable" role="status">${unavailable()}</p>`}
+    </section>
+    <section class="card trend-list" aria-label="最近 7 天明细">
+      <div class="table-label day-columns"><span>日期</span><span>${configured() ? "已记录 Token" : "本机 Token"}</span>
+        <span>额度消耗 <button type="button" data-action="explanation" aria-label="额度消耗说明" title="额度消耗说明">ⓘ</button></span></div>
+      <div class="rows">${[...days].reverse().map((day) => {
         const segments = day.quotaSegments ?? [];
         const partial = segments.some((part) => part.consumedPercent == null && part.recordedConsumedPercent != null)
           || (day.quotaConsumedPercent == null && day.recordedQuotaConsumedPercent != null);
         return `<div class="day-columns row${day.day === active ? " active" : ""} openable-row">
           <button type="button" class="row-open day-open" data-day="${escape(day.day)}" aria-label="查看 ${escape(day.day)} 的详情">
             ${escape(shortDay(day.day))}${day.day === today.day ? '<span class="day-tag">今天</span>' : ""}</button>
-          ${visible ? `<span>${tokenButton(day.displayedTokens)}
-            <span class="row-bar"><i data-progress="${100 * day.displayedTokens / largest}"></i></span></span>` : "<span>—</span>"}
-          <span>${segments.length ? `分 ${segments.length} 段` : escape(percentage(day.quotaConsumedPercent ?? day.recordedQuotaConsumedPercent))}
+          ${visible ? tokenButton(day.displayedTokens) : "<span>—</span>"}
+          <span class="day-quota">${dayQuota(day)}
             ${partial ? `<span class="quota-flag">${recordHelp("incomplete")}</span>` : ""}</span>
           <i class="chevron" aria-hidden="true"></i>
         </div>`;
       }).join("")}</div>
-      <p class="hint">ⓘ 点按日期查看当日详情</p>` : '<p class="empty">暂无趋势数据</p>'}`;
+    </section>
+  </div>`;
+}
+
+function cycleQuota(cycle, expanded = false) {
+  const last = cycle.quotaUsedPercent == null ? cycle.lastRecordedQuota : null;
+  const used = cycle.quotaUsedPercent ?? last?.usedPercent;
+  if (used == null) return expanded ? '<p class="muted">额度记录不足</p>' : '<span class="muted" title="额度记录不足">—</span>';
+  const label = last ? "最后记录" : "额度已用";
+  return `<div class="cycle-quota${used > 90 ? " warning" : ""}">
+    ${expanded ? `<small>${label}</small>` : ""}
+    <div class="cycle-quota-reading"${last ? ` title="${label} · ${time(last.fetchedAt, fullDate)}"` : ""}>
+      ${progressBar(used)}<strong>${escape(percentage(used))}</strong>
+    </div>
+    ${last ? recordHelp("incomplete") : ""}
+  </div>`;
 }
 
 function history(snapshot) {
   const entries = cycles(snapshot);
   const visible = totalsAvailable();
-  const summary = snapshot.currentCycle ? `当前 + 最近 ${entries.length - 1} 个` : `最近 ${entries.length} 个`;
-  return `${subpageHeader("历史周期", entries.length ? summary : "")}
-    ${visible ? "" : `<p class="hint warning">${unavailable()}</p>`}
+  return `<div class="page-scroll" data-scroll>
+    ${visible ? "" : `<p class="notice" role="status">${unavailable()}</p>`}
     ${entries.length ? `
       <div class="table-label cycle-columns"><span>周期</span><span>${configured() ? "已记录 Token" : "本机 Token"}</span><span>额度已用</span></div>
-      <div class="rows" data-scroll>${entries.map((cycle) => {
+      <div class="history-list">${entries.map((cycle) => {
         const current = cycle === snapshot.currentCycle;
-        return `<div class="cycle-columns row${current ? " active" : ""} openable-row">
+        return `<div class="card cycle-columns row${current ? " active" : ""} openable-row">
           <div class="cycle-description"><button type="button" class="row-open" data-cycle="${escape(cycle.startsAt)}">
-            ${shortDate(cycle.startsAt)} – ${shortDate(cycle.endsAt)} ${current ? '<em>当前</em>' : ""}</button>
+            ${shortDate(cycle.startsAt)} – ${shortDate(cycle.endsAt)}${current ? '<span class="day-tag">当前</span>' : ""}</button>
             <div class="cycle-notes">${visible ? `<small>${totalStatus(cycle.status)}</small>` : ""}${cycle.boundaryIsEstimated ? recordHelp("boundary") : ""}</div></div>
           ${visible ? tokenButton(cycle.displayedTokens) : "<span>—</span>"}
-          <span>${escape(percentage(cycle.quotaUsedPercent ?? cycle.lastRecordedQuota?.usedPercent))}
-            ${cycle.lastRecordedQuota && cycle.quotaUsedPercent == null ? `<span class="quota-flag">${recordHelp("incomplete")}</span>` : ""}</span>
+          ${cycleQuota(cycle)}
           <i class="chevron" aria-hidden="true"></i>
         </div>`;
-      }).join("")}</div>
-      <p class="hint">点按周期查看详情 · — 表示额度记录不足</p>` : '<p class="empty">暂无周期历史</p>'}`;
+      }).join("")}</div>` : '<p class="empty">暂无周期历史</p>'}
+  </div>`;
 }
 
 function consumption(complete, recorded) {
@@ -413,56 +491,70 @@ function deviceNote(note) {
   return note === "部分记录" ? recordHelp("partial") : note || "记录不足";
 }
 
-function detailDevices(kind, key, interval) {
-  return configured() && devices().length ? `<section class="detail-section detail-devices">
-    <h3>设备分项</h3>${deviceRows(kind, key, interval)}${syncStatus()}
-  </section>` : "";
+function detailTotal(tokens, source, reading) {
+  return reading.visible ? `<div class="detail-total">
+    ${tokenButton(tokens, { formatted: true })}
+    ${reading.note ? deviceNote(reading.note) : source ? `<span class="source-tag">${source}</span>` : ""}
+  </div>` : `<p class="total-unavailable" role="status">${reading.note ? deviceNote(reading.note) : unavailable()}</p>`;
+}
+
+function dayConsumption(day) {
+  const segments = day.quotaSegments ?? [];
+  return `<section class="card detail-section">
+    <h3>当日额度消耗</h3>
+    ${segments.length ? `<ol class="quota-timeline">
+      ${segments.map((part) => `<li>
+        <div class="section-heading"><span>${part.startsWithReset ? "重置后" : "重置前"}</span>
+          <strong>${escape(percentage(part.consumedPercent ?? part.recordedConsumedPercent))}</strong></div>
+        <div class="segment-meta"><small>${time(part.startsAt)} – ${time(part.endsAt)}</small>
+          ${part.consumedPercent == null && part.recordedConsumedPercent != null ? recordHelp("incomplete") :
+            part.consumedPercent == null ? "<small>额度记录不足</small>" : ""}</div>
+      </li>`).join("")}
+    </ol>` : `<p class="single-consumption">${consumption(day.quotaConsumedPercent, day.recordedQuotaConsumedPercent)}</p>`}
+  </section>`;
 }
 
 function dayDetail(day, entry) {
   const interval = dayInterval(day.day);
   const shown = entry ? deviceReading(entry, interval, day.displayedTokens) : { visible: totalsAvailable() };
-  const usage = shown.visible ? `<h3>${tokenButton(day.displayedTokens, { formatted: true })}${entry ? "" : ` · ${totalStatus(day.status)}`}</h3>
-    ${shown.note ? `<p>${deviceNote(shown.note)}</p>` : ""}${usageMetrics(day.localUsage)}${models(day.modelUsage, false)}`
-    : `<h3 class="warning">${entry ? deviceNote(shown.note) : unavailable()}</h3>`;
-  return `<section class="detail-section">${usage}
-    ${!entry && shown.visible ? duplicateNotice(duplicatesFor("day", day)) : ""}
+  const total = shown.visible ? day.displayedTokens : null;
+  return `<section class="card detail-section detail-hero">
+    ${detailTotal(day.displayedTokens, entry ? "设备记录" : totalStatus(day.status), shown)}
+    ${shown.visible ? usageMetrics(day.localUsage, true) : ""}
   </section>
-  ${entry ? "" : `${detailDevices("day", day.day, interval)}<section class="detail-section">
-    <h3>当日额度消耗</h3>
-    ${day.quotaSegments?.length ? day.quotaSegments.map((part) => `
-      <div class="detail-row"><strong>${consumption(part.consumedPercent, part.recordedConsumedPercent)}</strong>
-        <small>${time(part.startsAt)} 至 ${time(part.endsAt)}${part.startsWithReset ? " · 周期重置" : ""}</small></div>`).join("")
-      : `<p>${consumption(day.quotaConsumedPercent, day.recordedQuotaConsumedPercent)}</p>`}
-  </section>`}`;
+  ${entry ? "" : dayConsumption(day)}
+  ${shown.visible && day.modelUsage?.length ? `<section class="card detail-section"><h3>模型分布</h3>${models(day.modelUsage, false)}</section>` : ""}
+  ${entry ? "" : deviceSection("设备分项", "day", day.day, interval, total, shown.visible ? duplicatesFor("day", day) : 0)}`;
 }
 
 function cycleDetail(cycle, entry) {
   const interval = cycleInterval(cycle);
   const shown = entry ? deviceReading(entry, interval, cycle.displayedTokens) : { visible: totalsAvailable() };
-  const used = cycle.quotaUsedPercent != null ? `额度已用 ${escape(percentage(cycle.quotaUsedPercent))}` :
-    cycle.lastRecordedQuota ? `最后记录 ${escape(percentage(cycle.lastRecordedQuota.usedPercent))} ${recordHelp("incomplete")}` : "额度记录不足";
-  const title = shown.visible ? `${tokenButton(cycle.displayedTokens, { formatted: true })}${entry ? "" : ` · ${totalStatus(cycle.status)}`}`
-    : entry ? deviceNote(shown.note) : unavailable();
-  return `<section class="detail-section">
-    <h3${shown.visible ? "" : ' class="warning"'}>${title}</h3>
-    <p>${time(cycle.startsAt, true)} 至 ${time(cycle.endsAt, true)}${cycle.boundaryIsEstimated ? ` ${recordHelp("boundary")}` : ""}</p>
-    ${entry && shown.visible && shown.note ? `<p>${deviceNote(shown.note)}</p>` : ""}
-    ${entry ? "" : `<p>${used}</p>`}${shown.visible ? usageMetrics(cycle.usage) : ""}
-    ${!entry && shown.visible ? duplicateNotice(duplicatesFor("cycle", cycle)) : ""}
+  const total = shown.visible ? cycle.displayedTokens : null;
+  return `<section class="card detail-section detail-hero">
+    <p class="cycle-dates">${time(cycle.startsAt, fullDate)} 至 ${time(cycle.endsAt, fullDate)}
+      ${cycle.boundaryIsEstimated ? recordHelp("boundary") : ""}</p>
+    ${detailTotal(cycle.displayedTokens, entry ? "设备记录" : totalStatus(cycle.status), shown)}
+    ${entry ? "" : cycleQuota(cycle, true)}${shown.visible ? usageMetrics(cycle.usage) : ""}
   </section>
-  ${entry ? "" : detailDevices("cycle", cycle.startsAt, interval)}
-  ${cycle.dailyUsage?.length && (entry || shown.visible) ? `<section class="detail-section">
+  ${entry ? "" : deviceSection("设备分项", "cycle", cycle.startsAt, interval, total, shown.visible ? duplicatesFor("cycle", cycle) : 0)}
+  ${cycle.dailyUsage?.length && (entry || shown.visible) ? `<section class="card detail-section">
     <h3>周期内每日用量</h3>
-    ${cycle.dailyUsage.map((day) => {
+    <div class="cycle-days">${cycle.dailyUsage.map((day) => {
       const reading = entry ? deviceReading(entry, cycleInterval(day), day.displayedTokens) : { visible: true };
       const wholeDay = entry && findDay(entry.snapshot, day.day) ?
         `<button type="button" class="text-button" data-day="${escape(day.day)}" data-device="${escape(entry.device.id)}">全天明细</button>` : "";
-      return `<div class="detail-row split">
-        <span>${escape(day.day)}${entry ? `<small>${time(day.startsAt)} – ${time(day.endsAt)}</small>${wholeDay}` : `<small>${consumption(day.quotaConsumedPercent, day.recordedQuotaConsumedPercent)}</small>`}</span>
-        <span>${reading.visible ? tokenButton(day.displayedTokens) : ""}<small>${entry ? reading.note && deviceNote(reading.note) : totalStatus(day.status)}</small></span>
+      return `<div class="cycle-day">
+        <div><strong>${escape(day.day)}</strong>
+          <small>${entry ? `${time(day.startsAt)} – ${time(day.endsAt)}` :
+            consumption(day.quotaConsumedPercent, day.recordedQuotaConsumedPercent)}</small>${wholeDay}
+        </div>
+        <div class="cycle-day-reading">${reading.visible ? tokenButton(day.displayedTokens) : ""}
+          <small>${entry ? reading.note && deviceNote(reading.note) : totalStatus(day.status)}</small>
+          ${reading.visible && total > 0 ? progressBar(shareOf(day.displayedTokens, total), "cycle-day-progress") : ""}
+        </div>
       </div>`;
-    }).join("")}</section>` : ""}`;
+    }).join("")}</div></section>` : ""}`;
 }
 
 function disclosureState(scope) {
@@ -510,6 +602,7 @@ function showDetail(position, backgroundRefresh = false) {
   if (!backgroundRefresh || detailMarkup !== markup) {
     detailMarkup = markup;
     detailBody.innerHTML = markup;
+    applyProgress(detailBody);
     if (position) restoreDisclosures(detailBody, position.disclosed);
     dialog.scrollTop = position?.scroll ?? 0;
   }
@@ -518,17 +611,31 @@ function showDetail(position, backgroundRefresh = false) {
 
 function settingsMarkup() {
   const path = escape(state.codexHome ?? "未找到 Codex Home");
-  return `<section class="prefs-section">
-    <h3>本机目录</h3>
-    <div class="path-control"><code id="settings-home-path" title="${path}">${path}</code>
-      <button type="button" class="secondary-action" data-action="choose">更改目录…</button></div>
-    <p id="settings-path-feedback" class="setting-feedback" role="status"></p>
-  </section><section class="prefs-section">
+  const theme = document.documentElement.dataset.theme;
+  return `<section class="card prefs-section">
     <h3>外观</h3>
     <div class="looks-switch" role="group" aria-label="界面样式">${Object.entries(styles).map(([key, label]) =>
-      `<button type="button" data-style="${key}" aria-pressed="${key === style}">${icon(key)}${label}</button>`).join("")}</div>
-  </section><section class="prefs-section">
-    <h3>设备同步</h3>
+      `<button type="button" data-style="${key}" aria-pressed="${key === style}">
+        <span class="style-preview" aria-hidden="true">
+          ${key === "aurora" ? '<span class="preview-capsule"><i></i></span>' : quotaArc(72)}
+          <span class="style-check">${icon("check")}</span>
+        </span>
+        <span>${label}</span>
+      </button>`).join("")}</div>
+    <div class="theme-row">
+      <span id="theme-label">主题</span>
+      <div class="theme-switch" role="group" aria-labelledby="theme-label">${Object.entries(themes).map(([key, label]) =>
+        `<button type="button" data-theme="${key}" aria-pressed="${key === theme}">${label}</button>`).join("")}</div>
+    </div>
+  </section><section class="card prefs-section">
+    <h3>本机目录</h3>
+    <div class="path-control"><div class="path-capsule">${icon("folder")}<code id="settings-home-path" title="${path}">${path}</code></div>
+      <button type="button" class="secondary-action" data-action="choose" aria-label="更改本机目录">更改…</button></div>
+    <p id="settings-path-feedback" class="setting-feedback error" role="status"></p>
+  </section><section class="card prefs-section">
+    <div class="section-heading"><h3>设备同步</h3>
+      <span id="settings-sync-state" class="sync-state" data-enabled="${configured()}">${configured() ? "已启用" : "未启用"}</span>
+    </div>
     <div id="sync-fields" role="region" aria-label="设备同步设置"></div>
   </section>`;
 }
@@ -544,7 +651,7 @@ function settingsFields(settings) {
       <p class="setting-help">${settings.tokenConfigured ? "同一服务器留空沿用令牌。更换服务器时请重新填写。" : "在要同步的设备上填写相同服务器地址和专用令牌。"}</p>
       <p class="setting-feedback" role="status"></p>
       <div class="setting-actions">
-        <button type="button" data-action="settings-test">测试连接</button>
+        <button type="button" class="secondary-action" data-action="settings-test">测试连接</button>
         <button type="button" data-action="settings-cancel">取消</button>
         ${settings.enabled ? '<button type="button" data-action="settings-disable">停用同步</button>' : ""}
         <button type="submit" class="primary">${settings.enabled ? "保存" : "保存并启用"}</button>
@@ -569,8 +676,7 @@ function showSettingsShell() {
   if (selection?.kind === "settings") return;
   selection = { kind: "settings" };
   detailMarkup = undefined;
-  dialog.classList?.add("settings-dialog");
-  dialogHeader("设置");
+  dialogHeader("设置", pageLabels[view]);
   detailBody.innerHTML = settingsMarkup();
   if (!dialog.open) dialog.showModal();
   dialog.scrollTop = 0;
@@ -601,7 +707,14 @@ async function loadSyncSettings(session) {
     const fields = detailBody.querySelector("#sync-fields");
     if (fields) fields.innerHTML = '<p class="setting-help" role="status">正在读取同步设置…</p>';
     const settings = await invoke("sync_settings");
-    if (settingsSession === session && dialog.open && fields) fields.innerHTML = settingsFields(settings);
+    if (settingsSession === session && dialog.open && fields) {
+      fields.innerHTML = settingsFields(settings);
+      const syncState = detailBody.querySelector("#settings-sync-state");
+      if (syncState) {
+        syncState.dataset.enabled = String(settings.enabled);
+        syncState.textContent = settings.enabled ? "已启用" : "未启用";
+      }
+    }
   } catch (error) {
     if (settingsSession !== session) return;
     if (!session.paused) {
@@ -613,7 +726,7 @@ async function loadSyncSettings(session) {
       return;
     }
     const fields = detailBody.querySelector("#sync-fields");
-    if (fields) fields.innerHTML = `<p class="setting-feedback" role="alert">${escape(settingsError(error))}</p>
+    if (fields) fields.innerHTML = `<p class="setting-feedback error" role="alert">${escape(settingsError(error))}</p>
       <button type="button" class="text-button" data-action="settings-retry">重试</button>`;
   } finally {
     session.loading = false;
@@ -656,6 +769,15 @@ function changeStyle(chosen) {
   render();
 }
 
+function changeTheme(chosen) {
+  if (!Object.hasOwn(themes, chosen)) return;
+  document.documentElement.dataset.theme = chosen;
+  localStorage.setItem?.("interfaceTheme", chosen);
+  for (const button of detailBody.querySelectorAll("[data-theme]")) {
+    button.setAttribute("aria-pressed", String(button.dataset.theme === chosen));
+  }
+}
+
 function toggleTokenVisibility(button) {
   const token = button.form?.elements.token;
   if (!token) return;
@@ -672,6 +794,7 @@ async function submitSyncSettings(form, action) {
   const session = settingsSession;
   const testing = action === "test";
   if (!session || session.operation || (testing && form.reportValidity?.() === false)) return;
+  const restoreFocus = !usedPointer;
   const enabled = action === "save";
   const values = form.elements;
   const fields = {
@@ -683,8 +806,8 @@ async function submitSyncSettings(form, action) {
   const feedback = form.querySelector(".setting-feedback");
   session.operation = action;
   fieldset.disabled = true;
-  if (detailClose) detailClose.disabled = !testing;
-  feedback.classList?.toggle("success", false);
+  detailBack.disabled = detailClose.disabled = !testing;
+  feedback.classList?.remove("success", "error");
   feedback.textContent = testing ? "正在测试连接…" : enabled ? "正在保存设置…" : "正在停用同步…";
   try {
     const result = await invoke(testing ? "test_sync_connection" : "save_sync_settings", {
@@ -694,46 +817,61 @@ async function submitSyncSettings(form, action) {
     if (testing) {
       feedback.classList?.toggle("success", true);
       feedback.textContent = result;
-    } else closeDetails();
+    } else closeDetails(restoreFocus);
   } catch (error) {
-    if (settingsSession === session) feedback.textContent = settingsError(error);
+    if (settingsSession === session) {
+      feedback.classList?.add("error");
+      feedback.textContent = settingsError(error);
+    }
   } finally {
     session.operation = null;
     if (settingsSession === session) {
       fieldset.disabled = false;
-      if (detailClose) detailClose.disabled = false;
+      detailBack.disabled = detailClose.disabled = false;
     }
   }
 }
 
 function render() {
   const snapshot = state.snapshot;
-  const needsModelSpace = Boolean(snapshot?.today.modelUsage?.length);
-  const needsDeviceSpace = configured();
+  const quota = snapshot?.quota;
+  const clock = Date.now() / 1000;
+  const remaining = remainingQuota(quota);
+  const pace = remaining == null ? null : quotaPace(quota, clock, remaining);
+  const low = remaining != null && remaining <= 10 &&
+    (!pace || remaining < pace.remainingTime || quota.resetsAt - clock > 2 * 3600);
+  const needsModelSpace = totalsAvailable() && Boolean(snapshot?.today.modelUsage?.length);
+  const needsDeviceSpace = configured() && devices().length > 0;
   if (needsModelSpace !== hasModelRows || needsDeviceSpace !== hasDeviceRows) {
     hasModelRows = needsModelSpace;
     hasDeviceRows = needsDeviceSpace;
     invoke("resize_usage_panel", { hasModelRows, hasDeviceRows }).catch(onError);
   }
   document.documentElement.dataset.style = style;
-  document.documentElement.classList.toggle("low", Number.isFinite(snapshot?.quota?.usedPercent) && remainingQuota(snapshot.quota) <= 10);
-  const markup = !snapshot || view === "overview" ? overview(snapshot) : { trend, history }[view](snapshot);
-  if (markup !== panelMarkup || content.className !== view) {
-    const disclosed = disclosureState(content);
-    const scroll = content.querySelector("[data-scroll]")?.scrollTop ?? 0;
-    panelMarkup = markup;
+  document.documentElement.classList.toggle("low", low);
+  updateDashboardHeader(snapshot, clock);
+  const pageChanged = renderedView !== view;
+  if (pageChanged) {
+    renderedView = view;
     content.className = view;
-    content.innerHTML = markup;
-    restoreDisclosures(content, disclosed);
-    for (const item of content.querySelectorAll("[data-progress]")) item.style?.setProperty?.("--progress", item.dataset.progress + "%");
-    for (const marker of content.querySelectorAll("[data-pace]")) {
-      marker.style?.setProperty?.("--pace", marker.dataset.pace + "%");
-      marker.style?.setProperty?.("--pace-angle", `${Number(marker.dataset.pace) * 3.6}deg`);
+    for (const button of viewButtons) {
+      if (button.dataset.view === view) button.setAttribute("aria-current", "page");
+      else button.removeAttribute("aria-current");
     }
-    const scrollArea = content.querySelector("[data-scroll]");
+  }
+  const markup = view === "overview" ? overview(snapshot, { clock, remaining, pace }) : snapshot ? { trend, history }[view](snapshot)
+    : '<p class="empty">暂无用量数据</p>';
+  if (markup !== panelMarkup || pageChanged) {
+    const disclosed = pageChanged ? new Set() : disclosureState(panelPage);
+    const scroll = pageChanged ? 0 : panelPage.querySelector("[data-scroll]")?.scrollTop ?? 0;
+    panelMarkup = markup;
+    panelPage.innerHTML = markup;
+    restoreDisclosures(panelPage, disclosed);
+    applyProgress(panelPage);
+    const scrollArea = panelPage.querySelector("[data-scroll]");
     if (scrollArea) scrollArea.scrollTop = scroll;
     resizeObserver?.disconnect();
-    const items = content.querySelector(".overview-items");
+    const items = panelPage.querySelector(".overview-items");
     if (scrollArea && items && typeof window.ResizeObserver === "function") {
       resizeObserver ??= new window.ResizeObserver(updateScrollFade);
       resizeObserver.observe(scrollArea);
@@ -745,14 +883,19 @@ function render() {
   else if (dialog.open) showDetail(detailPosition(), true);
 }
 
+function applyProgress(scope) {
+  for (const item of scope.querySelectorAll("[data-progress]")) item.style.setProperty("--progress", item.dataset.progress + "%");
+  for (const marker of scope.querySelectorAll(".time-marker[data-pace]")) marker.style.setProperty("--pace", marker.dataset.pace + "%");
+}
+
 function onError() {
   state = { ...state, message: "无法读取用量。", refreshing: false };
   render();
 }
 
 function updateScrollFade() {
-  const area = content.querySelector(".overview-scroll");
-  const fade = content.querySelector(".scroll-fade");
+  const area = panelPage.querySelector(".overview-scroll");
+  const fade = panelPage.querySelector(".scroll-fade");
   if (area && fade) fade.hidden = area.scrollTop + area.clientHeight >= area.scrollHeight - 1;
 }
 
@@ -874,12 +1017,18 @@ function navigate(page) {
   clearCopyFeedback();
   dismissRecordHelp();
   view = page;
-  const scroller = content.querySelector("[data-scroll]");
-  if (scroller) scroller.scrollTop = 0;
   render();
 }
 
-function closeDetails(restoreFocus = true) {
+function restoreOpener(scope, opener) {
+  if (!opener) return;
+  const keys = ["action", "day", "cycle", "device"];
+  const replacement = opener.isConnected ? opener : [...scope.querySelectorAll("button")]
+    .find((button) => keys.every((key) => button.dataset[key] === opener.dataset[key]));
+  replacement?.focus?.({ preventScroll: true });
+}
+
+function closeDetails(restoreFocus = !usedPointer) {
   const session = settingsSession;
   settingsSession = undefined;
   releaseAutoHide(session);
@@ -889,20 +1038,19 @@ function closeDetails(restoreFocus = true) {
     const token = detailBody.querySelector('input[name="token"]');
     if (token) token.value = "";
     detailBody.innerHTML = "";
-    dialog.classList?.remove("settings-dialog");
-    if (detailClose) detailClose.disabled = false;
+    detailBack.disabled = detailClose.disabled = false;
   }
   selection = null;
   detailMarkup = undefined;
   clearCopyFeedback();
   dismissRecordHelp();
-  if (dialog.open) dialog.close();
+  const wasOpen = dialog.open;
+  if (wasOpen) dialog.close();
   render();
-  if (restoreFocus && opener) {
-    const keys = ["action", "day", "cycle", "device"];
-    const replacement = opener.isConnected ? opener : [...content.querySelectorAll("button")]
-      .find((button) => keys.every((key) => button.dataset[key] === opener.dataset[key]));
-    replacement?.focus?.({ preventScroll: true });
+  if (restoreFocus) restoreOpener(content, opener);
+  else if (wasOpen && content.contains(document.activeElement)) {
+    // WebKit 关闭弹窗时也会尝试还原焦点。
+    document.activeElement.blur();
   }
 }
 
@@ -914,9 +1062,10 @@ function showRecord(button) {
   dismissRecordHelp();
   if (dialog.open && selection) {
     const label = selection.kind === "cycle" ? "周期详情" : "当日详情";
-    const parent = { selection, position: detailPosition(), label };
+    const parent = { selection, position: detailPosition(), label, opener: button };
     selection = { kind, key: day ?? cycle, deviceId: device, parent, highlightedDay: selection.highlightedDay };
     showDetail();
+    if (!usedPointer) detailBack.focus?.({ preventScroll: true });
   } else {
     detailOpener = button;
     selection = { kind, key: day ?? cycle, deviceId: device, highlightedDay: view === "trend" ? day : undefined };
@@ -936,6 +1085,8 @@ function goBack(hideRoot = false) {
       dismissRecordHelp();
       selection = parent.selection;
       showDetail(parent.position);
+      if (!usedPointer) restoreOpener(detailBody, parent.opener);
+      else if (document.activeElement === detailBack) detailBack.blur();
     } else closeDetails();
   } else if (view !== "overview") navigate("overview");
   else if (hideRoot) {
@@ -946,6 +1097,7 @@ function goBack(hideRoot = false) {
 }
 
 function onKeydown(event) {
+  usedPointer = false;
   if (event.defaultPrevented || event.isComposing) return;
   if (event.key === "Escape") {
     event.preventDefault();
@@ -960,7 +1112,7 @@ function onKeydown(event) {
   const primary = (metaKey || ctrlKey) && !altKey;
   let action;
   if (primary && key.toLowerCase() === "r") action = refreshManually;
-  else if (primary && key === ",") action = openSettings;
+  else if (primary && key === ",") action = () => openSettings(target?.closest?.("button") ?? content.querySelector('[data-action="settings"]'));
   else if (!ctrlKey && ((metaKey && !altKey && key === "[") || (altKey && !metaKey && key === "ArrowLeft"))) action = goBack;
   if (action) {
     event.preventDefault();
@@ -975,12 +1127,16 @@ function panelHidden() {
   closeDetails(false);
 }
 
+function clickedButton(target) {
+  return target.closest("button") ?? target.closest(".openable-row")?.querySelector(".row-open");
+}
+
 content.addEventListener("scroll", updateScrollFade, true);
 content.addEventListener("toggle", updateScrollFade, true);
 window.addEventListener?.("resize", updateScrollFade);
 
 content.addEventListener("click", (event) => {
-  const button = event.target.closest("button");
+  const button = clickedButton(event.target);
   if (!button) return;
   const { view: page, day, cycle, action, copy } = button.dataset;
   if (page) return navigate(page);
@@ -997,6 +1153,7 @@ content.addEventListener("click", (event) => {
 document.addEventListener("click", (event) => {
   if (!event.target.closest?.('[data-action="record-help"]')) dismissRecordHelp();
 });
+document.addEventListener("pointerdown", () => { usedPointer = true; }, true);
 document.addEventListener("keydown", onKeydown);
 
 dialog.addEventListener("close", () => {
@@ -1008,12 +1165,12 @@ dialog.addEventListener("cancel", (event) => {
 });
 dialog.addEventListener("click", (event) => {
   if (savingSync()) return;
-  if (event.target === dialog) return closeDetails();
-  const button = event.target.closest("button");
+  const button = clickedButton(event.target);
   if (!button) return;
-  const { action, day, cycle, style: chosenStyle, copy } = button.dataset;
+  const { action, day, cycle, style: chosenStyle, theme: chosenTheme, copy } = button.dataset;
   if (copy != null) return copyTokens(copy);
   if (chosenStyle) return changeStyle(chosenStyle);
+  if (chosenTheme) return changeTheme(chosenTheme);
   if (action === "record-help") return toggleRecordHelp(button);
   if (action === "choose") return chooseHome();
   if (action === "detail-close" || action === "settings-cancel") return closeDetails();
@@ -1031,6 +1188,8 @@ dialog.addEventListener("submit", (event) => {
 });
 
 try {
+  const savedTheme = localStorage.getItem("interfaceTheme");
+  document.documentElement.dataset.theme = Object.hasOwn(themes, savedTheme) ? savedTheme : "system";
   const saved = localStorage.getItem("interfaceStyle");
   const migrated = saved ?? await invoke("legacy_interface_style");
   if (Object.hasOwn(styles, migrated)) {

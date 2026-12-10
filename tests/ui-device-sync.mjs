@@ -3,6 +3,8 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 const script = await readFile(new URL("../ui/app.js", import.meta.url), "utf8");
+const index = await readFile(new URL("../ui/index.html", import.meta.url), "utf8");
+const stylesheet = await readFile(new URL("../ui/style.css", import.meta.url), "utf8");
 const evaluate = Object.getPrototypeOf(async function () {}).constructor;
 
 function eventTarget(properties = {}) {
@@ -21,14 +23,38 @@ function click(target, dataset, properties = {}) {
   return target.dispatch("click", { target: { closest: () => button } });
 }
 
+function control(dataset) {
+  const attributes = new Map();
+  return { dataset, disabled: false, classList: { toggle() {} },
+    getAttribute: (name) => attributes.get(name),
+    setAttribute: (name, value) => attributes.set(name, value),
+    removeAttribute: (name) => attributes.delete(name),
+  };
+}
+
 async function mount({ preferences = {}, commands = {}, clipboard, fallbackCopy } = {}) {
   const calls = [];
   const events = new Map();
   const timers = new Map();
-  const panel = eventTarget();
+  const viewButtons = ["overview", "trend", "history"].map((view) => control({ view }));
+  const refreshButton = control({ action: "refresh" });
+  const panel = eventTarget({
+    contains() { return false; },
+    querySelector: (selector) => selector === '[data-action="refresh"]' ? refreshButton : undefined,
+    querySelectorAll: (selector) => selector === "[data-view]" ? viewButtons : [],
+  });
+  const panelPage = eventTarget();
+  const panelStatus = { ...control({}), text: { textContent: "" }, querySelector() { return this.text; } };
   let detailMarkup = "";
   const syncFields = { innerHTML: "" };
-  const detailBody = eventTarget({ writes: 0, querySelector: (selector) => selector === "#sync-fields" ? syncFields : undefined });
+  const syncState = { dataset: {} };
+  const styleButtons = ["aurora", "orbit"].map((style) => control({ style }));
+  const themeButtons = ["system", "light", "dark"].map((theme) => control({ theme }));
+  const detailBody = eventTarget({
+    writes: 0,
+    querySelector: (selector) => ({ "#sync-fields": syncFields, "#settings-sync-state": syncState })[selector],
+    querySelectorAll: (selector) => ({ "[data-style]": styleButtons, "[data-theme]": themeButtons })[selector] ?? [],
+  });
   Object.defineProperty(detailBody, "innerHTML", {
     get: () => detailMarkup,
     set: (value) => { detailMarkup = value; detailBody.writes++; },
@@ -40,12 +66,17 @@ async function mount({ preferences = {}, commands = {}, clipboard, fallbackCopy 
     open: false, scrollTop: 0, showModal() { this.open = true; },
     close() { this.open = false; this.dispatch("close"); },
   });
+  const rootClasses = new Set();
   const document = eventTarget({
     querySelector(selector) {
       return { "#content": panel, "#details": modal, "#detail-title": detailHeading,
-        "#detail-content": detailBody, "#detail-back": detailBack }[selector];
+        "#detail-content": detailBody, "#detail-back": detailBack, "#detail-close": control({}),
+        "#panel-page": panelPage, "#panel-status": panelStatus }[selector];
     },
-    documentElement: { dataset: {}, classList: { toggle() {} } },
+    documentElement: { dataset: {}, classList: {
+      toggle(name, enabled) { if (enabled) rootClasses.add(name); else rootClasses.delete(name); },
+      contains: (name) => rootClasses.has(name),
+    } },
   });
   if (fallbackCopy) {
     let selected;
@@ -71,8 +102,9 @@ async function mount({ preferences = {}, commands = {}, clipboard, fallbackCopy 
     return {
       show(fixture, page) {
         state = fixture;
+        view = page;
         render();
-        return ({ overview, trend, history })[page](state.snapshot);
+        return panelPage.innerHTML;
       },
       detail(fixture, target) {
         state = fixture;
@@ -81,7 +113,8 @@ async function mount({ preferences = {}, commands = {}, clipboard, fallbackCopy 
         return document.querySelector('#detail-content').innerHTML;
       },
     };`)(window, document, localStorage, schedule, (id) => timers.delete(id));
-  return { ...ui, panel, modal, document, calls, events, timers, detailBody, detailHeading, detailBackLabel, syncFields };
+  return { ...ui, panel, panelPage, panelStatus, refreshButton, viewButtons, modal, document, calls,
+    events, timers, detailBody, detailHeading, detailBackLabel, syncFields, styleButtons, themeButtons, syncState };
 }
 
 const ui = await mount({ preferences: { interfaceStyle: "aurora" } });
@@ -113,6 +146,28 @@ const twoDevices = {
   observedAt: end / 1000, sync: { configured: true }, combinedAvailable: true, duplicateTokens: 0,
 };
 
+test("single-column grids can shrink around long model names", () => {
+  const shrinkableGrids = [...stylesheet.matchAll(/([^{}]+)\{[^{}]*grid-template-columns:\s*minmax\(0, 1fr\);/g)]
+    .flatMap((match) => match[1].split(",").map((selector) => selector.trim()));
+  for (const selector of [".overview-items", ".page-scroll", ".model-list", ".history-list", "#detail-content"]) {
+    assert.ok(shrinkableGrids.includes(selector), selector);
+  }
+});
+
+test("the persistent segmented navigation updates its current page in all three directions", async () => {
+  assert.deepEqual([...index.matchAll(/data-view="([^"]+)"/g)].map((match) => match[1]), ["overview", "trend", "history"]);
+  assert.match(index, /<nav class="segments-nav"[\s\S]*概览[\s\S]*最近 7 天[\s\S]*历史周期/);
+  const page = await mount();
+  page.events.get("usage-snapshot")({ payload: twoDevices });
+  for (const view of ["trend", "history", "overview"]) {
+    await click(page.panel, { view });
+    assert.equal(page.panel.className, view);
+    assert.deepEqual(page.viewButtons.filter((button) => button.getAttribute("aria-current") === "page")
+      .map((button) => button.dataset.view), [view]);
+    assert.doesNotMatch(page.panelPage.innerHTML, /data-view=/);
+  }
+});
+
 test("combined and device totals share the overview and all untrusted text is escaped", () => {
   const html = ui.show({ ...twoDevices, sync: { configured: true, error: "<script>alert(1)</script>" } }, "overview");
   assert.match(html, /今日已记录合计/);
@@ -122,6 +177,13 @@ test("combined and device totals share the overview and all untrusted text is es
   assert.match(html, /&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt;/);
   assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.doesNotMatch(html, /<(?:img|script|b onclick)\b/);
+  assert.match(html, /class="card today"[\s\S]*?<\/section>\s*<section class="device-section"/);
+  assert.match(html, /class="sync-status warning"[^>]*title="同步异常 · &lt;script&gt;/);
+  assert.equal((html.match(/class="device-tile openable-row"/g) ?? []).length, 2);
+  assert.match(html, /title="本机" role="img" aria-label="本机"/);
+  assert.match(html, /class="device-reading"[\s\S]*?title="占已记录合计">66\.7%/);
+  assert.match(stylesheet, /\.device-grid\s*\{[^}]*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)[^}]*gap: 7px/);
+  assert.match(stylesheet, /\.device-tile:only-child\s*\{\s*grid-column: 1 \/ -1/);
 });
 
 test("missing or partial coverage does not display zero while fully covered zero is visible", () => {
@@ -134,6 +196,20 @@ test("missing or partial coverage does not display zero while fully covered zero
   assert.match(row("partial"), /部分记录/);
   assert.doesNotMatch(row("missing") + row("partial"), />\s*0\s*</);
   assert.match(row("idle"), />\s*0\s*</);
+  assert.equal((html.match(/class="device-tile openable-row"/g) ?? []).length, 3);
+});
+
+test("clicking a device tile progress area opens the device detail without intercepting copies", async () => {
+  let copied;
+  const page = await mount({ clipboard: { async writeText(value) { copied = value; } } });
+  page.events.get("usage-snapshot")({ payload: twoDevices });
+  const button = { dataset: { day: dayKey, device: "mac" } };
+  const tile = { querySelector: (selector) => selector === ".row-open" ? button : undefined };
+  await page.panel.dispatch("click", { target: { closest: (selector) => selector === ".openable-row" ? tile : null } });
+  assert.match(page.detailHeading.textContent, /Nc 的 Mac/);
+  await click(page.modal, { copy: "100" });
+  assert.equal(copied, "100");
+  assert.equal(page.modal.open, true);
 });
 
 test("conflict hides aggregate values while date and cycle device details remain available", () => {
@@ -145,6 +221,7 @@ test("conflict hides aggregate values while date and cycle device details remain
   }
   const day = ui.detail(conflict, { kind: "day", key: dayKey });
   assert.match(day, /合计暂不可用[\s\S]*Nc 的 Mac/);
+  assert.doesNotMatch(day, /占已记录合计/);
   const selectedDay = ui.detail(conflict, { kind: "day", key: dayKey, deviceId: "mac" });
   assert.match(selectedDay, /100 Token[\s\S]*&lt;img/);
   const cycle = ui.detail(conflict, { kind: "cycle", key: String(start / 1000) });
@@ -189,12 +266,82 @@ test("both quota styles mark remaining time and skip malformed windows", async (
     s.quota.resetsAt = now + 600;
     assert.match(page.show(fixture, "overview"), /重置前可用 76%/);
     s.quota.resetsAt = now - 600;
-    assert.match(page.show(fixture, "overview"), /data-pace="0\.0"[\s\S]*时间剩余 0%/);
+    const expired = page.show(fixture, "overview");
+    assert.match(expired, /data-pace="0\.0"[\s\S]*时间剩余 0%/);
+    assert.match(expired, /class="pace-badge warning">等待新额度<\/span>/);
+    assert.doesNotMatch(expired, /节奏宽裕|重置前可用/);
     s.quota.resetsAt = now + 3600;
     s.quota.startsAt = now + 600;
     assert.match(page.show(fixture, "overview"), /data-pace="100\.0"[\s\S]*时间剩余 100%/);
     s.quota.resetsAt = now + 600;
     assert.doesNotMatch(page.show(fixture, "overview"), /data-pace=|NaN/);
+  }
+});
+
+test("weekly pace badges and SVG arc use the same remaining-time reference", async () => {
+  const now = Date.now() / 1000;
+  const s = snapshot(150);
+  s.quota = { startsAt: now - 86400, resetsAt: now + 86400, fetchedAt: now, usedPercent: 28 };
+  const page = await mount({ preferences: { interfaceStyle: "orbit" } });
+  const fixture = { ...twoDevices, snapshot: s };
+  const markup = page.show(fixture, "overview");
+  assert.match(markup, /节奏宽裕 \+22%/);
+  assert.match(markup, /<svg class="quota-arc" viewBox="0 0 108 100"/);
+  assert.match(markup, /A41 41 0 1 1 [^"]+" pathLength="100" stroke-linecap="round" stroke-dasharray="72 100"/);
+  const marker = markup.match(/class="pace-dot" r="3\.5" cx="([^"]+)"\s+cy="([^"]+)" data-pace="50\.0"/);
+  assert.ok(marker);
+  assert.ok(Math.abs(Number(marker[1]) - 54) < 0.05 && Math.abs(Number(marker[2]) - 11) < 0.05);
+  s.quota.usedPercent = 34.6;
+  assert.match(page.show(fixture, "overview"), /节奏宽裕 \+15%/);
+  s.quota.usedPercent = 50;
+  assert.match(page.show(fixture, "overview"), /节奏均衡/);
+  s.quota.usedPercent = 61.8;
+  assert.match(page.show(fixture, "overview"), /消耗偏快 -12%/);
+  s.quota.usedPercent = 94;
+  assert.match(page.show(fixture, "overview"), /class="pace-badge warning">消耗偏快 -44%/);
+  const original = await mount();
+  assert.match(original.show(fixture, "overview"), /class="quota-track"[\s\S]*?class="quota-fill" data-progress="6"/);
+});
+
+test("a low quota stays green when pace is comfortable close to reset", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const s = snapshot(150);
+  const resetsAt = now + 3600;
+  s.quota = { startsAt: resetsAt - 7 * 86400, resetsAt, fetchedAt: now, usedPercent: 94 };
+  for (const interfaceStyle of ["aurora", "orbit"]) {
+    const page = await mount({ preferences: { interfaceStyle } });
+    const fixture = { ...twoDevices, snapshot: s };
+    const badge = () => page.show(fixture, "overview").match(/<span class="pace-badge[^"]*">[^<]+<\/span>/)?.[0];
+    const low = () => page.document.documentElement.classList.contains("low");
+    s.quota.usedPercent = 94;
+    assert.equal(badge(), '<span class="pace-badge ahead">节奏宽裕 +5%</span>');
+    assert.equal(low(), false);
+    s.quota.usedPercent = 95;
+    assert.equal(badge(), '<span class="pace-badge">节奏均衡</span>');
+    assert.equal(low(), false);
+  }
+});
+
+test("low quota is flagged for tight pace, long waits, and missing pace", async () => {
+  const page = await mount();
+  const now = Math.floor(Date.now() / 1000);
+  const snapshotWithQuota = snapshot(150);
+  const fixture = { ...twoDevices, snapshot: snapshotWithQuota };
+  const cases = [
+    [97, 3600, 86400, true],
+    [95, 7200, 7 * 86400, false],
+    [95, 3 * 3600, 7 * 86400, true],
+    [90, 3600, null, true],
+    [89, 3 * 3600, 86400, false],
+    [95, -60, 7 * 86400, false],
+  ];
+  for (const [usedPercent, secondsLeft, duration, expected] of cases) {
+    const resetsAt = now + secondsLeft;
+    snapshotWithQuota.quota = { usedPercent, resetsAt, fetchedAt: now };
+    if (duration != null) snapshotWithQuota.quota.startsAt = resetsAt - duration;
+    page.show(fixture, "overview");
+    assert.equal(page.document.documentElement.classList.contains("low"), expected,
+      `used ${usedPercent}%, ${secondsLeft}s until reset`);
   }
 });
 
@@ -205,12 +352,52 @@ test("positive input shows cache hit rate and clicking a Token value copies the 
   s.today.localUsage = { inputTokens: 1120000, cachedInputTokens: 874000, outputTokens: 164000 };
   const html = page.show({ ...twoDevices, snapshot: s }, "overview");
   assert.match(html, /其中缓存[\s\S]*78%[\s\S]*data-copy="874000"/);
+  const composition = html.match(/<div class="token-composition"[^>]+>([\s\S]*?)<\/div>/)[1];
+  const widths = [...composition.matchAll(/data-progress="([^"]+)"/g)].map((match) => Number(match[1]));
+  assert.deepEqual(widths, [874000, 246000, 164000].map((tokens) => 100 * tokens / 1284000));
   assert.match(html, /aria-label="复制 874,000 Token"/);
   await click(page.panel, { copy: "874000" });
   assert.equal(copied, "874000");
   s.today.localUsage = usage(0);
   s.today.modelUsage = [];
   assert.doesNotMatch(page.show({ ...twoDevices, snapshot: s }, "overview"), /class="hit-rate"/);
+});
+
+test("trend columns follow seven dates and render reset segments and partial readings", async () => {
+  const s = snapshot(150);
+  s.today.quotaSegments = [
+    { startsAt: start / 1000, endsAt: start / 1000 + 3600, startsWithReset: false, consumedPercent: 12 },
+    { startsAt: start / 1000 + 3600, endsAt: end / 1000, startsWithReset: true, recordedConsumedPercent: 7 },
+  ];
+  const previous = Array.from({ length: 6 }, (_, i) => ({ ...s.today, day: `2026-11-${19 + i}`, displayedTokens: 25 * (i + 1), quotaSegments: null }));
+  s.recentDays = [...previous, s.today];
+  const page = await mount();
+  const fixture = { ...twoDevices, snapshot: s };
+  const markup = page.show(fixture, "trend");
+  assert.equal((markup.match(/class="trend-column(?: is-today)?"/g) ?? []).length, 7);
+  assert.match(markup, /class="trend-column is-today"[\s\S]*?data-progress="100"/);
+  assert.deepEqual([...markup.matchAll(/data-day="([^"]+)"/g)].map((match) => match[1]), s.recentDays.map((day) => day.day).reverse());
+  assert.match(markup, /12%[\s\S]*重置前[\s\S]*7%[\s\S]*重置后[\s\S]*data-note="incomplete"/);
+  await click(page.panel, { day: dayKey });
+  const detail = page.detailBody.innerHTML;
+  assert.match(detail, /class="quota-timeline"[\s\S]*重置前[\s\S]*12%[\s\S]*重置后[\s\S]*7%[\s\S]*data-note="incomplete"/);
+  assert.match(detail, /模型分布[\s\S]*class="progress-track model-progress"[\s\S]*设备分项[\s\S]*class="device-grid"/);
+  for (const html of [index, markup, detail]) {
+    const tags = html.match(/<[a-z](?:[^'">]|"[^"]*"|'[^']*')*>/gi) ?? [];
+    const attributes = tags.flatMap((tag) => [...tag.matchAll(/\s+([\w:-]+)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/g)]
+      .map((match) => match[1]));
+    assert.ok(attributes.every((name) => !/^(style$|on)/i.test(name)));
+  }
+});
+
+test("historical cycle usage shows a warning bar and retains the last reading and estimated boundary", () => {
+  const s = snapshot(150);
+  const cycle = s.currentCycle;
+  cycle.lastRecordedQuota = { usedPercent: 92.5, fetchedAt: end / 1000 };
+  cycle.boundaryIsEstimated = true;
+  const fixture = { ...twoDevices, snapshot: s };
+  assert.match(ui.show(fixture, "history"), /当前[\s\S]*data-note="boundary"[\s\S]*class="cycle-quota warning"[\s\S]*data-progress="92\.5"[\s\S]*92\.5%[\s\S]*data-note="incomplete"/);
+  assert.match(ui.detail(fixture, { kind: "cycle", key: String(start / 1000) }), /边界估算[\s\S]*最后记录[\s\S]*92\.5%[\s\S]*周期内每日用量[\s\S]*cycle-day-progress/);
 });
 
 test("an older failed clipboard write cannot overwrite a newer copy through fallback", async () => {
@@ -239,15 +426,15 @@ test("moving between pages or opening details keeps the panel size and clears th
   const page = await mount();
   page.events.get("usage-snapshot")({ payload: twoDevices });
   await click(page.panel, { view: "trend" });
-  assert.match(page.panel.innerHTML, /class="day-tag">今天/);
-  assert.doesNotMatch(page.panel.innerHTML, /\brow active\b/);
+  assert.match(page.panelPage.innerHTML, /class="day-tag">今天/);
+  assert.doesNotMatch(page.panelPage.innerHTML, /\brow active\b/);
   await click(page.panel, { day: dayKey });
-  assert.match(page.panel.innerHTML, /\brow active\b/);
+  assert.match(page.panelPage.innerHTML, /\brow active\b/);
   const writes = page.detailBody.writes;
   page.events.get("usage-snapshot")({ payload: { ...twoDevices } });
   assert.equal(page.detailBody.writes, writes, "identical data must preserve the existing detail DOM");
   page.modal.close();
-  assert.doesNotMatch(page.panel.innerHTML, /\brow active\b/);
+  assert.doesNotMatch(page.panelPage.innerHTML, /\brow active\b/);
   await click(page.panel, { view: "overview" });
   assert.deepEqual(page.calls.filter(([name]) => name === "resize_usage_panel"), [
     ["resize_usage_panel", { hasModelRows: true, hasDeviceRows: true }],
@@ -259,16 +446,16 @@ test("refresh feedback only reports success for an acknowledged manual refresh",
   const page = await mount({ commands: { refresh_usage: () => reply } });
   page.events.get("usage-snapshot")({ payload: twoDevices });
   await click(page.panel, { action: "refresh" });
-  assert.doesNotMatch(page.panel.innerHTML, /刚刚已更新/);
-  assert.match(page.panel.innerHTML, /暂未更新/);
+  assert.doesNotMatch(page.panelStatus.text.textContent, /刚刚已更新/);
+  assert.match(page.panelStatus.text.textContent, /暂未更新/);
   reply = true;
   await click(page.panel, { action: "refresh" });
-  assert.match(page.panel.innerHTML, /刚刚已更新/);
+  assert.match(page.panelStatus.text.textContent, /刚刚已更新/);
   const timeout = [...page.timers.values()].find(({ delay }) => delay === 1800);
   assert.ok(timeout);
   timeout.handler();
   page.events.get("usage-snapshot")({ payload: { ...twoDevices, refreshing: false } });
-  assert.doesNotMatch(page.panel.innerHTML, /刚刚已更新/);
+  assert.doesNotMatch(page.panelStatus.text.textContent, /刚刚已更新/);
 });
 
 test("renaming the open device updates the heading without replacing the unchanged detail body", async () => {
@@ -308,6 +495,82 @@ test("settings wait for native focus protection and release it when the panel is
     ["set_panel_auto_hide_paused", { paused: true }],
     ["set_panel_auto_hide_paused", { paused: false }],
   ]);
+});
+
+test("settings previews preserve the draft and store the existing orbit preference key", async () => {
+  const preferences = { interfaceStyle: "aurora" };
+  const page = await mount({ preferences, commands: {
+    sync_settings: () => ({ deviceName: 'Mac <i>', serverUrl: "https://example.test", enabled: true, tokenConfigured: true }),
+  } });
+  page.events.get("usage-snapshot")({ payload: twoDevices });
+  await click(page.panel, { action: "settings" });
+  await new Promise(setImmediate);
+  assert.equal(page.detailBackLabel.textContent, "概览");
+  assert.equal((page.detailBody.innerHTML.match(/class="card prefs-section"/g) ?? []).length, 3);
+  assert.match(page.detailBody.innerHTML, /data-style="aurora" aria-pressed="true"[\s\S]*preview-capsule[\s\S]*原生卡片/);
+  assert.match(page.detailBody.innerHTML, /data-style="orbit" aria-pressed="false"[\s\S]*quota-arc[\s\S]*圆弧仪表/);
+  assert.equal(page.syncState.dataset.enabled, "true");
+  assert.equal(page.syncState.textContent, "已启用");
+  assert.match(page.syncFields.innerHTML, /value="Mac &lt;i&gt;"/);
+  assert.match(page.syncFields.innerHTML, /测试连接[\s\S]*取消[\s\S]*停用同步[\s\S]*type="submit"[^>]*>保存/);
+  const writes = page.detailBody.writes;
+  await click(page.modal, { style: "orbit" });
+  assert.equal(preferences.interfaceStyle, "orbit");
+  assert.equal(page.document.documentElement.dataset.style, "orbit");
+  assert.equal(page.detailBody.writes, writes);
+  assert.deepEqual(page.styleButtons.map((button) => button.getAttribute("aria-pressed")), ["false", "true"]);
+  assert.equal(page.modal.open, true);
+});
+
+test("theme switches immediately and preserves the open settings form", async () => {
+  const preferences = { interfaceStyle: "orbit" };
+  const page = await mount({ preferences, commands: {
+    sync_settings: () => ({ deviceName: "My Mac", serverUrl: "", enabled: false, tokenConfigured: false }),
+  } });
+  await click(page.panel, { action: "settings" });
+  await new Promise(setImmediate);
+  assert.equal(page.document.documentElement.dataset.theme, "system");
+  const appearance = page.detailBody.innerHTML.split("</section>", 1)[0];
+  assert.match(appearance, /id="theme-label">主题/);
+  assert.deepEqual([...appearance.matchAll(/data-theme="([^"]+)" aria-pressed="([^"]+)">([^<]+)/g)].map((match) => match.slice(1)),
+    [["system", "true", "跟随系统"], ["light", "false", "浅色"], ["dark", "false", "深色"]]);
+  const writes = page.detailBody.writes;
+  const form = page.syncFields.innerHTML;
+  const calls = page.calls.length;
+  for (const theme of ["dark", "light", "system"]) {
+    await click(page.modal, { theme });
+    assert.equal(page.document.documentElement.dataset.theme, theme);
+    assert.equal(preferences.interfaceTheme, theme);
+    assert.deepEqual(page.themeButtons.filter((button) => button.getAttribute("aria-pressed") === "true")
+      .map((button) => button.dataset.theme), [theme]);
+  }
+  assert.equal(page.document.documentElement.dataset.style, "orbit");
+  assert.equal(page.detailBody.writes, writes);
+  assert.equal(page.syncFields.innerHTML, form);
+  assert.equal(page.calls.length, calls);
+  assert.equal(page.modal.open, true);
+});
+
+test("startup restores the saved theme and falls back to system for unknown values", async () => {
+  for (const [saved, expected] of [["light", "light"], ["dark", "dark"], ["system", "system"], ["auto", "system"]]) {
+    const page = await mount({ preferences: { interfaceTheme: saved } });
+    assert.equal(page.document.documentElement.dataset.theme, expected, saved);
+    page.show(twoDevices, "history");
+    assert.equal(page.document.documentElement.dataset.theme, expected, saved);
+  }
+});
+
+test("settings keep the sync form when its status badge is absent", async () => {
+  const page = await mount({ commands: {
+    sync_settings: () => ({ deviceName: "My Mac", serverUrl: "https://example.test", enabled: true, tokenConfigured: true }),
+  } });
+  const query = page.detailBody.querySelector;
+  page.detailBody.querySelector = (selector) => selector === "#settings-sync-state" ? null : query(selector);
+  await click(page.panel, { action: "settings" });
+  await new Promise(setImmediate);
+  assert.match(page.syncFields.innerHTML, /<form id="sync-form"[\s\S]*value="My Mac"/);
+  assert.doesNotMatch(page.syncFields.innerHTML, /重试/);
+  assert.equal(page.modal.open, true);
 });
 
 test("connection errors stay in settings and keep the current draft", async () => {
@@ -378,20 +641,55 @@ test("back shortcuts navigate drill-down levels and work without interrupting ed
   assert.equal(page.calls.filter(([name]) => name === "hide_usage").length, 1);
 });
 
+test("pointer dismissal clears the native focus return but Escape restores the opener", async () => {
+  const page = await mount({ commands: {
+    sync_settings: () => ({ deviceName: "My Mac", serverUrl: "", enabled: false, tokenConfigured: false }),
+  } });
+  let restored = 0;
+  const gear = {
+    dataset: { action: "settings" },
+    isConnected: true,
+    focus() { restored++; page.document.activeElement = gear; },
+    blur() { page.document.activeElement = null; },
+  };
+  page.panel.contains = (element) => element === gear;
+  const close = page.modal.close;
+  page.modal.close = () => {
+    page.document.activeElement = gear;
+    close.call(page.modal);
+  };
+  const key = (key, modifiers = {}) => page.document.dispatch("keydown", { key, preventDefault() {}, ...modifiers });
+  await key(",", { metaKey: true, target: { closest: (selector) => selector === "button" ? gear : null } });
+  await new Promise(setImmediate);
+  assert.equal(page.modal.open, true);
+  page.document.dispatch("pointerdown");
+  await click(page.modal, { action: "detail-close" });
+  assert.equal(page.modal.open, false);
+  assert.equal(restored, 0);
+  assert.equal(page.document.activeElement, null);
+
+  await click(page.panel, gear.dataset, gear);
+  await new Promise(setImmediate);
+  await key("Escape");
+  assert.equal(page.modal.open, false);
+  assert.equal(restored, 1);
+  assert.equal(page.document.activeElement, gear);
+});
+
 test("quit requires confirmation and disarms after three seconds or leaving the overview", async () => {
   const page = await mount();
   page.events.get("usage-snapshot")({ payload: twoDevices });
   await click(page.panel, { action: "exit" });
-  assert.match(page.panel.innerHTML, /确认退出/);
+  assert.match(page.panelPage.innerHTML, /确认退出/);
   assert.equal(page.calls.some(([name]) => name === "exit_usage"), false);
   const timeout = [...page.timers.values()].find(({ delay }) => delay === 3000);
   assert.ok(timeout);
   timeout.handler();
-  assert.doesNotMatch(page.panel.innerHTML, /确认退出/);
+  assert.doesNotMatch(page.panelPage.innerHTML, /确认退出/);
   await click(page.panel, { action: "exit" });
   await click(page.panel, { view: "trend" });
   await click(page.panel, { view: "overview" });
-  assert.doesNotMatch(page.panel.innerHTML, /确认退出/);
+  assert.doesNotMatch(page.panelPage.innerHTML, /确认退出/);
   await click(page.panel, { action: "exit" });
   await click(page.panel, { action: "exit" });
   assert.equal(page.calls.filter(([name]) => name === "exit_usage").length, 1);
