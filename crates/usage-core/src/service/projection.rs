@@ -126,11 +126,12 @@ impl UsageService {
                 Arc::new(combined)
             }
         };
+        let active = self.store.active_quota_history(start, now)?;
         let mut cycles = self.store.cycles()?;
         let mut history = Vec::new();
         if let Some(quota) = &quota {
             history = quota_history(&self.store, start, now, &quota.limit_id)?;
-            cycles = reconcile::update_cycles(&cycles, quota, &events, &history);
+            cycles = reconcile::update_cycles(&cycles, quota, &events, &active);
         }
         let last_updated_at = quota
             .iter()
@@ -165,7 +166,6 @@ impl UsageService {
             .filter(|&time| time > now)
             .min_by(f64::total_cmp)
             .unwrap_or(f64::INFINITY);
-        let active = self.store.active_quota_history(start, now)?;
         let session_hints = history
             .into_iter()
             .filter(|q| {

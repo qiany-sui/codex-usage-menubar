@@ -10,8 +10,7 @@ pub fn update_cycles(
     events: &[StoredUsageEvent],
     quota_history: &[QuotaSnapshot],
 ) -> Vec<QuotaCycle> {
-    let reset_starts = observed_reset_starts(quota, quota_history);
-    let mut cycles = cycle_boundaries(existing, quota, &reset_starts);
+    let mut cycles = cycle_boundaries(existing, quota, quota_history);
     recalculate_cycle_usage(&mut cycles, events);
     cycles
 }
@@ -19,33 +18,65 @@ pub fn update_cycles(
 fn cycle_boundaries(
     existing: &[QuotaCycle],
     quota: &QuotaSnapshot,
-    reset_starts: &HashMap<u64, Timestamp>,
+    history: &[QuotaSnapshot],
 ) -> Vec<QuotaCycle> {
-    let quota_start = corrected_start(quota.starts_at, reset_starts);
-    let mut cycles = normalize(existing, reset_starts);
-
-    if let Some(current) = cycles.last_mut() {
-        if same_reset(current.starts_at, quota_start, reset_starts) {
-            current.ends_at = quota.resets_at;
-            current.boundary_is_estimated = false;
-        } else if quota_start > current.starts_at {
-            current.ends_at = current.ends_at.min(quota_start);
-            cycles.push(empty_cycle(quota_start, quota.resets_at, false));
+    let starts = observed_reset_starts(quota, history);
+    let weekly = crate::model::is_weekly(quota.window_duration_minutes);
+    let mut cycles: Vec<QuotaCycle> = Vec::new();
+    for reading in history
+        .iter()
+        .filter(|reading| {
+            reading.limit_id == quota.limit_id && reading.fetched_at <= quota.fetched_at
+        })
+        .chain(std::iter::once(quota))
+    {
+        let start = corrected_start(reading.starts_at, &starts);
+        match cycles.last_mut() {
+            Some(current) if current.starts_at == start => current.ends_at = reading.resets_at,
+            Some(current) if current.starts_at > start => {}
+            _ => cycles.push(empty_cycle(start, reading.resets_at, false)),
         }
-    } else {
-        cycles.push(empty_cycle(quota_start, quota.resets_at, false));
+    }
+
+    // 主动观测优先。保留已无原始读数的旧周期，周边界估算则重新生成，避免旧碎片改变起点。
+    for stored in existing {
+        if weekly && stored.boundary_is_estimated {
+            continue;
+        }
+        let start = corrected_start(stored.starts_at, &starts);
+        if !cycles
+            .iter()
+            .any(|c| same_reset(c.starts_at, start, &starts))
+        {
+            cycles.push(empty_cycle(
+                start,
+                stored.ends_at,
+                stored.boundary_is_estimated,
+            ));
+        }
+    }
+    cycles.sort_by(|left, right| left.starts_at.total_cmp(&right.starts_at));
+    for index in 1..cycles.len() {
+        let next_start = cycles[index].starts_at;
+        let cycle = &mut cycles[index - 1];
+        cycle.ends_at = cycle.ends_at.min(next_start);
     }
 
     let max_cycles = crate::model::CYCLE_COUNT;
-    if crate::model::is_weekly(quota.window_duration_minutes) {
+    if weekly {
         let duration = quota.window_duration_minutes as f64 * 60.0;
         // 先补观测之间的空档。倒序最多保留九期，长时间离线也不会无限生成周期。
         let mut newest: Vec<QuotaCycle> = Vec::with_capacity(max_cycles);
-        for cycle in cycles.into_iter().rev() {
+        for mut cycle in cycles.into_iter().rev() {
             while newest.len() < max_cycles
                 && let Some(end) = newest.last().map(|c| c.starts_at)
                 && end > cycle.ends_at
             {
+                // 预计结束与实际重置可能相差几秒。以后一段的起点为界，不为误差单独分期。
+                if end - cycle.ends_at <= RESET_TOLERANCE_SECONDS {
+                    cycle.ends_at = end;
+                    break;
+                }
                 newest.push(empty_cycle((end - duration).max(cycle.ends_at), end, true));
             }
             if newest.len() == max_cycles {
@@ -82,20 +113,7 @@ pub(crate) fn recalculate_cycle_usage(cycles: &mut [QuotaCycle], events: &[Store
 }
 
 pub(crate) fn shared_cycles(quota: &QuotaSnapshot, history: &[QuotaSnapshot]) -> Vec<QuotaCycle> {
-    let starts = observed_reset_starts(quota, history);
-    let mut observed: Vec<QuotaCycle> = Vec::new();
-    for reading in history
-        .iter()
-        .filter(|reading| reading.limit_id == quota.limit_id)
-    {
-        let start = corrected_start(reading.starts_at, &starts);
-        match observed.last_mut() {
-            Some(current) if current.starts_at == start => current.ends_at = reading.resets_at,
-            Some(current) if current.starts_at > start => {}
-            _ => observed.push(empty_cycle(start, reading.resets_at, false)),
-        }
-    }
-    cycle_boundaries(&observed, quota, &starts)
+    cycle_boundaries(&[], quota, history)
 }
 
 pub(super) fn observed_reset_starts(
@@ -171,43 +189,6 @@ fn same_reset(left: Timestamp, right: Timestamp, reset_starts: &HashMap<u64, Tim
         (Some(left), Some(right)) => left == right,
         _ => (left - right).abs() <= RESET_TOLERANCE_SECONDS,
     }
-}
-
-fn normalize(existing: &[QuotaCycle], reset_starts: &HashMap<u64, Timestamp>) -> Vec<QuotaCycle> {
-    let mut sorted: Vec<_> = existing
-        .iter()
-        .map(|cycle| {
-            empty_cycle(
-                corrected_start(cycle.starts_at, reset_starts),
-                cycle.ends_at,
-                cycle.boundary_is_estimated,
-            )
-        })
-        .collect();
-    sorted.sort_by(|left, right| {
-        left.starts_at
-            .total_cmp(&right.starts_at)
-            .then_with(|| left.ends_at.total_cmp(&right.ends_at))
-            .then_with(|| left.boundary_is_estimated.cmp(&right.boundary_is_estimated))
-    });
-
-    let mut merged: Vec<QuotaCycle> = Vec::new();
-    for candidate in sorted {
-        if let Some(current) = merged.last_mut()
-            && same_reset(current.starts_at, candidate.starts_at, reset_starts)
-        {
-            current.ends_at = current.ends_at.max(candidate.ends_at);
-            current.boundary_is_estimated &= candidate.boundary_is_estimated;
-        } else {
-            merged.push(candidate);
-        }
-    }
-    for index in 1..merged.len() {
-        let next_start = merged[index].starts_at;
-        let cycle = &mut merged[index - 1];
-        cycle.ends_at = cycle.ends_at.min(next_start);
-    }
-    merged
 }
 
 fn empty_cycle(

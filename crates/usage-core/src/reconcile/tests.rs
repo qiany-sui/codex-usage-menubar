@@ -262,8 +262,15 @@ fn whole_unobserved_weeks_keep_tokens_between_confirmed_cycles() {
     let local = update_cycles(&previous, &later, &events, &history);
     let mut shared = shared_cycles(&later, &history);
     recalculate_cycle_usage(&mut shared, &events);
-    for cycles in [local, shared] {
+    let rebuilt = update_cycles(&[], &later, &events, &history);
+    let legacy = update_cycles(&previous, &later, &events, &[]);
+    for cycles in [local, shared, rebuilt, legacy] {
         assert_eq!(cycles.len(), 9);
+        assert!(
+            cycles
+                .iter()
+                .any(|c| c.starts_at == MIDNIGHT && !c.boundary_is_estimated)
+        );
         assert_eq!(cycles.iter().map(|c| c.displayed_tokens).sum::<i64>(), 250);
         assert!(cycles.windows(2).all(|w| w[0].ends_at == w[1].starts_at));
         assert!(
@@ -274,4 +281,74 @@ fn whole_unobserved_weeks_keep_tokens_between_confirmed_cycles() {
                 .boundary_is_estimated
         );
     }
+}
+
+#[test]
+fn reset_drift_does_not_take_a_history_slot_or_lose_boundary_tokens() {
+    let first = quota(MIDNIGHT, 96., MIDNIGHT + 7. * DAY - 44.);
+    for (drift, missed_weeks) in [(22., 0), (60., 1), (1., 2), (0., 3)] {
+        let boundary = first.resets_at + drift;
+        let start = boundary + missed_weeks as f64 * 7. * DAY;
+        let next = quota(start, 0., start + 1.);
+        let history = [first.clone(), next.clone()];
+        let events = [event(boundary - 1., 12, None), event(boundary, 14, None)];
+        let previous = update_cycles(&[], &first, &[], &[]);
+        let local = update_cycles(&previous, &next, &events, &history);
+        let mut shared = shared_cycles(&next, &history);
+        recalculate_cycle_usage(&mut shared, &events);
+        for cycles in [local, shared] {
+            let earlier = &cycles[cycles.len() - missed_weeks - 2];
+            assert_eq!(earlier.starts_at, MIDNIGHT);
+            assert_eq!(earlier.ends_at, boundary);
+            assert_eq!(earlier.displayed_tokens, 12);
+            let later = &cycles[cycles.len() - missed_weeks - 1];
+            assert_eq!(later.starts_at, boundary);
+            assert_eq!(later.boundary_is_estimated, missed_weeks > 0);
+            assert_eq!(later.displayed_tokens, 14);
+            assert_eq!(cycles.iter().map(|c| c.displayed_tokens).sum::<i64>(), 26);
+        }
+    }
+}
+
+#[test]
+fn stored_estimate_cannot_shift_a_confirmed_reset_after_restart() {
+    let first = quota(MIDNIGHT, 96., MIDNIGHT + 7. * DAY - 44.);
+    let start = first.resets_at + 22.;
+    let next = quota(start, 0., start + 1.);
+    let latest = quota(start + 2. * DAY, 1., start + 2. * DAY + 1.);
+    let history = [first.clone(), next.clone(), latest.clone()];
+    let events = [event(start - 1., 12, None), event(start, 14, None)];
+    let mut stored = update_cycles(&[], &first, &[], &[]);
+    let mut fragment = stored.last().unwrap().clone();
+    fragment.starts_at = first.resets_at;
+    fragment.ends_at = start;
+    fragment.boundary_is_estimated = true;
+    stored.push(fragment);
+    stored.push(update_cycles(&[], &next, &[], &[]).pop().unwrap());
+    for merged in [false, true] {
+        if merged {
+            stored.remove(stored.len() - 2);
+            stored.last_mut().unwrap().starts_at = first.resets_at;
+        }
+        let cycles = update_cycles(&stored, &latest, &events, &history);
+        let pair = &cycles[cycles.len() - 3..];
+        assert_eq!(pair[0].ends_at, start);
+        assert_eq!(pair[0].displayed_tokens, 12);
+        assert_eq!(pair[1].starts_at, start);
+        assert_eq!(pair[1].displayed_tokens, 14);
+    }
+}
+
+#[test]
+fn gaps_outside_reset_tolerance_stay_unconfirmed() {
+    let first = quota(MIDNIGHT, 96., MIDNIGHT + 7. * DAY - 44.);
+    let start = first.resets_at + 61.;
+    let latest = quota(start, 0., start + 1.);
+    let events = [event(first.resets_at, 12, None), event(start, 14, None)];
+    let cycles = update_cycles(&[], &latest, &events, &[first.clone(), latest.clone()]);
+    let gap = &cycles[cycles.len() - 2];
+    assert!(gap.boundary_is_estimated);
+    assert_eq!((gap.starts_at, gap.ends_at), (first.resets_at, start));
+    assert_eq!(gap.displayed_tokens, 12);
+    assert_eq!(cycles.last().unwrap().displayed_tokens, 14);
 }
