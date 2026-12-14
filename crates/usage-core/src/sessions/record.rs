@@ -104,7 +104,7 @@ impl LogQuota {
 pub(super) enum Entry {
     Model(Option<String>),
     Token(TokenRecord),
-    InvalidToken,
+    InvalidToken(Option<Timestamp>),
 }
 
 pub(super) fn parse(line: &[u8]) -> Option<Entry> {
@@ -114,7 +114,7 @@ pub(super) fn parse(line: &[u8]) -> Option<Entry> {
             return line
                 .windows(13)
                 .any(|w| w == b"\"token_count\"")
-                .then_some(Entry::InvalidToken);
+                .then_some(Entry::InvalidToken(None));
         }
     };
     if !matches!(envelope.kind.as_deref(), Some("event_msg" | "turn_context")) {
@@ -150,17 +150,24 @@ pub(super) fn parse(line: &[u8]) -> Option<Entry> {
             ),
         ) => Some(Entry::Model(None)),
         ("event_msg", Some("token_count")) => {
-            Some(parse_token(envelope.timestamp, payload).map_or(Entry::InvalidToken, Entry::Token))
+            let time = envelope.timestamp.and_then(record_time);
+            Some(
+                time.and_then(|at| parse_token(at, payload))
+                    .map_or(Entry::InvalidToken(time), Entry::Token),
+            )
         }
         _ => None,
     }
 }
 
-fn parse_token(timestamp: Option<&RawValue>, payload: &str) -> Option<TokenRecord> {
-    let timestamp: &str = serde_json::from_str(timestamp?.get()).ok()?;
+fn record_time(timestamp: &RawValue) -> Option<Timestamp> {
+    let timestamp: &str = serde_json::from_str(timestamp.get()).ok()?;
     let datetime = DateTime::parse_from_rfc3339(timestamp).ok()?;
     // ISO8601DateFormatter 保留到毫秒，去重签名必须沿用同一精度。
-    let occurred_at = datetime.timestamp_millis() as Timestamp / 1000.0;
+    Some(datetime.timestamp_millis() as Timestamp / 1000.0)
+}
+
+fn parse_token(occurred_at: Timestamp, payload: &str) -> Option<TokenRecord> {
     let payload: TokenPayload<'_> = serde_json::from_str(payload).ok()?;
     let (last, total) = match payload.info {
         Some(info) => (
@@ -190,23 +197,33 @@ fn parse_token(timestamp: Option<&RawValue>, payload: &str) -> Option<TokenRecor
 pub(super) struct TokenRecord {
     pub(super) occurred_at: Timestamp,
     pub(super) last: Option<TokenBreakdown>,
-    total: Option<TokenBreakdown>,
+    pub(super) total: Option<TokenBreakdown>,
     pub(super) quota: Option<QuotaSnapshot>,
 }
 
 impl TokenRecord {
-    pub(super) fn ingest(&self, previous: &mut Option<TokenBreakdown>) -> Delta {
-        if self.total.is_some() && self.total == *previous {
+    pub(super) fn ingest(
+        &self,
+        previous: &mut Option<TokenBreakdown>,
+        inferred: &mut bool,
+    ) -> Delta {
+        let Some(total) = self.total else {
+            let Some(last) = self.last else {
+                return Delta::Skip;
+            };
+            // 单次值已经计入。下一次只有累计值时，须扣除这部分，跨游标也一样。
+            *previous = Some(previous.unwrap_or_default().saturating_add(last));
+            *inferred = true;
+            return Delta::Usage(last);
+        };
+        let was_inferred = std::mem::take(inferred);
+        let prior = previous.replace(total);
+        if prior == Some(total) {
             return Delta::Skip;
         }
-        let prior = *previous;
-        *previous = self.total.or(prior);
         if let Some(last) = self.last {
             return Delta::Usage(last);
         }
-        let Some(total) = self.total else {
-            return Delta::Skip;
-        };
         let Some(prior) = prior else {
             return Delta::Usage(total);
         };
@@ -214,7 +231,12 @@ impl TokenRecord {
             || total.cached_input_tokens < prior.cached_input_tokens
             || total.output_tokens < prior.output_tokens
         {
-            return Delta::Usage(total);
+            // 两个真实累计值可以识别重置，推算值回退时无法确定哪些单次值已经包含在内。
+            return if was_inferred {
+                Delta::Invalid
+            } else {
+                Delta::Usage(total)
+            };
         }
         let delta = TokenBreakdown {
             input_tokens: total.input_tokens - prior.input_tokens,

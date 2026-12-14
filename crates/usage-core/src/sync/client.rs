@@ -16,6 +16,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(4);
@@ -47,6 +48,7 @@ pub struct SyncEngine {
     cache: Cache,
     outbox: Outbox,
     status: SyncState,
+    view_cache: Arc<Mutex<presentation::ViewCache>>,
 }
 
 impl SyncEngine {
@@ -78,6 +80,7 @@ impl SyncEngine {
             cache,
             outbox: Outbox::default(),
             status,
+            view_cache: Default::default(),
         })
     }
 
@@ -95,7 +98,12 @@ impl SyncEngine {
             .days
             .values()
             .filter_map(|row| Some((row.entry.clone()?, row.document.clone())));
-        presentation::RemoteSnapshot::new(self.config.device.clone(), self.state(), rows)
+        presentation::RemoteSnapshot::new(
+            self.config.device.clone(),
+            self.state(),
+            rows,
+            self.view_cache.clone(),
+        )
     }
 
     #[cfg(test)]
@@ -143,6 +151,7 @@ impl SyncEngine {
     }
 
     fn prepare_cache(&mut self, local: &LocalUsageData) -> Result<NaiveDate> {
+        self.status.upload_blocked = local.scan_failed();
         let from = floor_millis(local.history_start)
             .and_then(utc_day)
             .ok_or_else(|| anyhow::anyhow!("invalid sync history start"))?;
@@ -177,7 +186,7 @@ impl SyncEngine {
                         .map(|&day| (self.config.device.id.clone(), day))
                         .collect::<Vec<_>>();
                     self.cache
-                        .update_upload_queue(&self.config.device.id, None, &keys)
+                        .update_upload_queue(&self.config.device.id, std::iter::empty(), &keys)
                         .map_err(|_| cache_error())?;
                 }
                 return Err(error);
@@ -186,6 +195,7 @@ impl SyncEngine {
         self.cache
             .save_entries(from, manifest.values().cloned())
             .map_err(|_| cache_error())?;
+        self.status.last_manifest_at = Some(now);
         let mut jobs = Vec::new();
         for (&day, upload) in uploads {
             let key = (self.config.device.id.clone(), day);
@@ -214,15 +224,10 @@ impl SyncEngine {
                 fingerprint,
             ));
         }
-        let scanned_days = uploads
-            .keys()
-            .next()
-            .copied()
-            .zip(uploads.keys().next_back().copied());
         self.cache
             .update_upload_queue(
                 &self.config.device.id,
-                scanned_days,
+                uploads.keys().copied(),
                 jobs.iter().map(|job| &job.3),
             )
             .map_err(|_| cache_error())?;
@@ -309,7 +314,11 @@ impl SyncEngine {
             return Err(error);
         }
         if !(pass.interrupted)() {
-            self.cache.mark_success(now).map_err(|_| cache_error())?;
+            // 完整清单足以核实缓存保留范围，本机索引受阻时不推进同步成功时间。
+            let successful_at = (!local.scan_failed() && !uploads.is_empty()).then_some(now);
+            self.cache
+                .finish_transfer(successful_at)
+                .map_err(|_| cache_error())?;
         }
         Ok(())
     }

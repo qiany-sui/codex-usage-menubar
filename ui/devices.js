@@ -51,14 +51,16 @@ export function deviceView(state) {
   }
 
   function syncStatus() {
-    const { configured: enabled, syncing, lastSuccessAt, error, pendingDays } = state.sync ?? {};
+    const { configured: enabled, syncing, lastSuccessAt, lastManifestAt, uploadBlocked, error, pendingDays } = state.sync ?? {};
     if (!enabled) return "";
     const last = lastSuccessAt != null ? `上次同步 ${time(lastSuccessAt)}` : "";
     const pending = pendingDays > 0 ? `${pendingDays} 天待同步` : "";
-    const primary = error ? "同步异常" : syncing ? "正在同步…" : pending || last || "等待首次同步";
-    const summary = last && primary !== last ? `${primary} · ${last}` : primary;
-    const description = [summary, error, pending !== primary && pending].filter(Boolean).join(" · ");
-    return `<span class="sync-status${error ? " warning" : ""}" role="status" title="${escape(description)}">
+    const primary = error ? "同步异常" : uploadBlocked ? "本机上传受阻" : syncing ? "正在同步…" : pending || last || "等待首次同步";
+    const summary = !uploadBlocked && last && primary !== last ? `${primary} · ${last}` : primary;
+    const description = [summary, error, pending !== primary && pending,
+      uploadBlocked && "本机日志不完整，仅上传已确认的日期",
+      uploadBlocked && lastManifestAt != null && `上次清单 ${time(lastManifestAt)}`].filter(Boolean).join(" · ");
+    return `<span class="sync-status${error || uploadBlocked ? " warning" : ""}" role="status" title="${escape(description)}">
       ${icon("cloud")}<span>${escape(summary)}</span>
     </span>`;
   }

@@ -31,12 +31,13 @@ impl Outbox {
             quotas: local.quota_history.clone(),
             ..Self::default()
         };
-        if let Some(coverage) = local.coverage
-            && let (Some(first), Some(last)) = (
+        for coverage in local.verified_coverage() {
+            let (Some(first), Some(last)) = (
                 utc_day(coverage.from_ms),
                 utc_day(coverage.to_ms.saturating_sub(1)),
-            )
-        {
+            ) else {
+                continue;
+            };
             for day in first.iter_days().take_while(|day| *day <= last) {
                 let start = day_start(day)?;
                 let from = start.max(coverage.from_ms);

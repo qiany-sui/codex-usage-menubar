@@ -24,6 +24,8 @@ pub struct SyncState {
     pub syncing: bool,
     pub awaiting_first_manifest: bool,
     pub last_success_at: Option<Timestamp>,
+    pub last_manifest_at: Option<Timestamp>,
+    pub upload_blocked: bool,
     pub error: Option<String>,
     pub pending_days: usize,
 }

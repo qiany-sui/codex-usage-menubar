@@ -174,3 +174,65 @@ fn snapshots_are_ordered_even_at_the_same_clock() {
     view.replace(older);
     assert_eq!(view.revision, 2);
 }
+
+#[test]
+fn real_local_scan_states_render_in_overview_and_trend() -> anyhow::Result<()> {
+    use chrono::TimeZone;
+    let root = tempfile::tempdir()?;
+    let time = Local
+        .with_ymd_and_hms(2026, 10, 22, 12, 0, 0)
+        .earliest()
+        .unwrap();
+    let now = time.timestamp() as f64;
+    let record = |n: i64| {
+        serde_json::json!({"timestamp":(time-chrono::Duration::seconds(1)).to_rfc3339(),
+        "type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{
+        "input_tokens":n,"cached_input_tokens":0,"output_tokens":0}}}})
+        .to_string()
+            + "\n"
+    };
+    let mut views = std::collections::BTreeMap::new();
+    for (name, contents) in [
+        ("unscanned", None),
+        ("empty", Some(String::new())),
+        ("tail", Some(record(20).trim_end().into())),
+        ("invalid", Some(record(-1))),
+        ("partial", Some(record(20) + &record(-1))),
+    ] {
+        let home = root.path().join(name);
+        fs::create_dir_all(&home)?;
+        let mut core =
+            UsageService::open(&home.join("test.sqlite"), home.clone(), Some(home.clone()))?;
+        if let Some(contents) = contents {
+            fs::create_dir(home.join("sessions"))?;
+            if !contents.is_empty() {
+                fs::write(home.join("sessions/sample.jsonl"), contents)?;
+            }
+            core.refresh(RefreshReason::SessionsChanged, now, |_| {})?;
+        }
+        let local = core.local_usage(now)?;
+        views.insert(
+            name,
+            ViewState {
+                presentation: Some(UsagePresentation::local_scan(
+                    local.snapshot.clone(),
+                    Some(&local),
+                )),
+                observed_at: Some(now),
+                ..ViewState::default()
+            },
+        );
+    }
+    let input = root.path().join("views.json");
+    fs::write(&input, serde_json::to_vec(&views)?)?;
+    let output = std::process::Command::new("node")
+        .arg("../tests/render-local.mjs")
+        .arg(input)
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}

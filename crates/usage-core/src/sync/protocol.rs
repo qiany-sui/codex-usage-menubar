@@ -292,14 +292,26 @@ impl Upload {
             events: &'a [SyncEvent],
             quota_snapshots: &'a [QuotaSnapshot],
         }
-        let mut digest = Sha256::new();
+        // 直接流式计算协议摘要，不为每个分片额外分配一份序列化正文。
+        struct HashWriter(Sha256);
+        impl Write for HashWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.update(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut digest = HashWriter(Sha256::new());
         Contents {
             device: &self.device,
             events: &self.events,
             quota_snapshots: &self.quota_snapshots,
         }
         .serialize(&mut Serializer::with_formatter(&mut digest, EcmaNumbers))?;
-        Ok(hex(&digest.finalize()))
+        Ok(hex(&digest.0.finalize()))
     }
 }
 

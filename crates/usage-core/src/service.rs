@@ -5,7 +5,7 @@ use crate::model::{
 };
 use crate::model::{Coverage, LocalUsageData, ceil_millis, floor_millis};
 use crate::reconcile::{self, SnapshotInput};
-pub use crate::sessions::SESSION_DIRECTORIES;
+pub use crate::sessions::{SESSION_DIRECTORIES, session_roots};
 use crate::sessions::{ScanState, SessionIndexer};
 use crate::store::Store;
 mod projection;
@@ -46,15 +46,19 @@ pub struct UsageService {
     profile: PathBuf,
     last_index: Option<Timestamp>,
     scanned: Option<(PathBuf, Timestamp, Timestamp)>,
+    partial: Option<(PathBuf, Vec<Coverage>)>,
     retained_since: Option<Timestamp>,
+    last_cleanup: Option<Timestamp>,
     next_connect: Timestamp,
     quitting: Arc<AtomicBool>,
 }
 
 impl UsageService {
     pub fn open(database: &Path, profile: PathBuf, selected_home: Option<PathBuf>) -> Result<Self> {
+        let store = Store::open(database)?;
         Ok(Self {
-            store: Store::open(database)?,
+            retained_since: store.retained_since()?,
+            store,
             projection: None,
             indexer: SessionIndexer::default(),
             server: None,
@@ -62,7 +66,8 @@ impl UsageService {
             profile,
             last_index: None,
             scanned: None,
-            retained_since: None,
+            partial: None,
+            last_cleanup: None,
             next_connect: 0.0,
             quitting: Arc::default(),
         })
@@ -74,10 +79,7 @@ impl UsageService {
     }
 
     pub fn valid_selected_home(path: &Path) -> bool {
-        path.is_absolute()
-            && SESSION_DIRECTORIES
-                .iter()
-                .any(|directory| path.join(directory).is_dir())
+        path.is_absolute() && session_roots(path).is_ok_and(|roots| !roots.is_empty())
     }
 
     fn selected_home(&self) -> Option<&Path> {
@@ -109,6 +111,7 @@ impl UsageService {
         self.next_connect = 0.0;
         self.last_index = None;
         self.scanned = None;
+        self.partial = None;
         self.projection = None;
         Ok(())
     }
@@ -132,6 +135,25 @@ impl UsageService {
             let to_ms = floor_millis(to.min(now))?;
             (from_ms < to_ms).then_some(Coverage { from_ms, to_ms })
         });
+        if data.scan_failed()
+            && let Some((home, ranges)) = &self.partial
+            && self.codex_home().as_ref() == Some(home)
+            && let (Some(start), Some(end)) = (
+                ceil_millis(
+                    data.history_start
+                        .max(self.retained_since.unwrap_or(data.history_start)),
+                ),
+                floor_millis(now),
+            )
+        {
+            for range in ranges {
+                let from_ms = start.max(range.from_ms);
+                let to_ms = end.min(range.to_ms);
+                if from_ms < to_ms {
+                    data.verified_ranges.push(Coverage { from_ms, to_ms });
+                }
+            }
+        }
         Ok(data)
     }
 
@@ -306,6 +328,14 @@ impl UsageService {
     ) -> Result<()> {
         self.last_index = Some(now);
         let home = self.codex_home();
+        // 保留窗口向过去扩大时，旧游标只能证明文件已读过，不能证明相应事件仍在库里。
+        self.indexer.replay = self.retained_since.is_some_and(|floor| cutoff < floor)
+            && self.scanned.as_ref().is_none_or(|(previous, from, _)| {
+                Some(previous) != home.as_ref() || cutoff < *from
+            });
+        if self.indexer.replay {
+            self.indexer.clear();
+        }
         let result = home
             .as_ref()
             .context("Codex Home unavailable")
@@ -314,12 +344,17 @@ impl UsageService {
                     .index(home, cutoff, &Local, &mut self.store, &self.quitting)
             });
         self.ensure_running()?;
+        self.indexer.replay = false;
+        self.partial = None;
         match result {
             Ok(scan) if scan.state == ScanState::Complete => {
                 self.scanned = home.map(|home| (home, cutoff, now));
                 success(state, FailureSource::SessionIndexing, None);
             }
             Ok(scan) => {
+                if scan.state == ScanState::Partial {
+                    self.partial = home.map(|home| (home, scan.verified_ranges(cutoff, now)));
+                }
                 if scan.state == ScanState::Retry {
                     self.last_index = None;
                 }

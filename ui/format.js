@@ -86,15 +86,15 @@ function tokenComposition(usage) {
   </div>`;
 }
 
-export function usageMetrics(usage, withComposition = false) {
+export function usageMetrics(usage, reading, withComposition = false) {
   const values = [["输入", usage.inputTokens], ["其中缓存", usage.cachedInputTokens], ["输出", usage.outputTokens]];
-  const hitRate = usage.inputTokens > 0 ? percentage(100 * (usage.cachedInputTokens / usage.inputTokens)) : "";
+  const hitRate = usage.inputTokens > 0 && (usage.cachedInputTokens > 0 || reading.coverage === "complete") ? percentage(100 * (usage.cachedInputTokens / usage.inputTokens)) : "";
   return `${withComposition ? tokenComposition(usage) : ""}<div class="metrics">${values.map(([label, value], index) => `
     <div class="metric"><div class="metric-label"><i aria-hidden="true"></i>${label}${index === 1 && hitRate ? `<span class="hit-rate" title="缓存命中率">${escape(hitRate)}</span>` : ""}</div>
-      ${tokenButton(value, { className: index === 1 ? "copy-cache" : "" })}</div>`).join("")}</div>`;
+      ${value > 0 || reading.coverage === "complete" ? tokenButton(value, { className: index === 1 ? "copy-cache" : "" }) : "—"}</div>`).join("")}</div>`;
 }
 
-export function models(usage, collapsible) {
+export function models({ modelUsage: usage, reading }, collapsible) {
   if (!usage?.length) return "";
   const modelTokens = usage.map((entry) => entry.usage.inputTokens + entry.usage.outputTokens);
   const total = modelTokens.reduce((sum, tokens) => sum + tokens, 0);
@@ -106,7 +106,7 @@ export function models(usage, collapsible) {
         ${share == null ? "" : progressBar(share, "model-progress")}
         <small class="model-share">${escape(percentage(share))}</small><strong>${compact(modelTokens[index])}</strong>
         <i class="chevron" aria-hidden="true"></i></summary>
-      ${usageMetrics(entry.usage)}
+      ${usageMetrics(entry.usage, reading)}
     </details>`;
   }).join("")}</div>`;
   return collapsible ? `<details class="models" data-disclosure="models"><summary>按模型<i class="chevron" aria-hidden="true"></i></summary>${list}</details>` : list;

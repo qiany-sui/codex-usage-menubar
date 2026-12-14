@@ -772,3 +772,21 @@ test("duplicate devices do not show misleading shares and unknown days have no a
   assert.match(trend, /日均 Token<\/small><strong>—<\/strong>/);
   assert.doesNotMatch(trend, /data-copy="0"/);
 });
+
+test("a blocked local upload stays visible after a successful manifest check", async () => {
+  const page = await mount();
+  const body = page.show({ ...twoDevices, sync: { ...twoDevices.sync,
+    lastManifestAt: end / 1000, uploadBlocked: true, pendingDays: 0 } }, "overview");
+  assert.match(body, /本机上传受阻/);
+  assert.match(body, /上次清单/);
+  assert.doesNotMatch(body, /上次同步/);
+});
+
+test("seven visible partial days never show an unqualified daily average", async () => {
+  const page = await mount();
+  const data = snapshot(100, 100, "partial");
+  data.recentDays = Array.from({ length: 7 }, (_, i) => ({ ...data.today, day: "2026-11-" + (19+i) }));
+  assert.match(page.show({ ...twoDevices, snapshot: data }, "trend"), /日均 Token<\/small><strong>—<\/strong>/);
+  data.recentDays = data.recentDays.map((day) => ({...day,reading:{...day.reading,coverage:"complete"}}));
+  assert.match(page.show({ ...twoDevices, snapshot: data }, "trend"), /日均 Token<\/small><strong>100<\/strong>/);
+});

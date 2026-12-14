@@ -81,6 +81,7 @@ impl UsageService {
             old.version == version
                 && old.data.failed_sources == state.failed_sources
                 && old.data.snapshot.today.day == local.date_naive()
+                && (now == old.data.now || old.data.snapshot.can_advance_clock())
                 && old
                     .data
                     .quota_history
@@ -164,14 +165,26 @@ impl UsageService {
             .filter(|&time| time > now)
             .min_by(f64::total_cmp)
             .unwrap_or(f64::INFINITY);
+        let active = self.store.active_quota_history(start, now)?;
+        let session_hints = history
+            .into_iter()
+            .filter(|q| {
+                q.fetched_at >= start
+                    && active
+                        .binary_search_by(|a| a.fetched_at.total_cmp(&q.fetched_at))
+                        .is_err()
+            })
+            .collect();
         let projection = Projection {
             data: LocalUsageData {
                 now,
                 snapshot,
                 events,
-                quota_history: Arc::new(self.store.active_quota_history(start, now)?),
+                quota_history: Arc::new(active),
+                session_hints: Arc::new(session_hints),
                 failed_sources: state.failed_sources,
                 coverage: None,
+                verified_ranges: Vec::new(),
                 history_start: start,
             },
             cycles,
@@ -186,18 +199,24 @@ impl UsageService {
     pub(super) fn finish_refresh(&mut self, now: Timestamp) -> Result<UsageSnapshot> {
         let projection = self.project(now)?;
         let snapshot = projection.data.snapshot.clone();
-        let Some(quota) = &snapshot.quota else {
-            return Ok(snapshot);
-        };
         let cycles = projection.cycles.clone();
-        if cycles != self.store.cycles()? {
+        if snapshot.quota.is_some() && cycles != self.store.cycles()? {
             self.store.replace_cycles(&cycles)?;
         }
-        if let Some(cutoff) = retention_cutoff(&cycles, quota, now)?
-            && self.retained_since.is_none_or(|previous| cutoff > previous)
+        let cutoff = match &snapshot.quota {
+            Some(quota) => retention_cutoff(&cycles, quota, now)?,
+            // 尚无官方周期，给可能的九个最长周窗口留足 70 个完整自然日。
+            None => local_day(now, &Local)
+                .and_then(|day| day.checked_sub_days(Days::new(70)))
+                .and_then(|day| reconcile::day_start(day, &Local))
+                .map(|at| cycles.first().map_or(at, |old| at.min(old.starts_at))),
+        };
+        if let Some(cutoff) = cutoff
+            && self.last_cleanup.is_none_or(|previous| cutoff != previous)
         {
             prune_local_usage(&mut self.store, cutoff)?;
-            self.retained_since = Some(cutoff);
+            self.retained_since = self.store.retained_since()?;
+            self.last_cleanup = Some(cutoff);
         }
         Ok(snapshot)
     }

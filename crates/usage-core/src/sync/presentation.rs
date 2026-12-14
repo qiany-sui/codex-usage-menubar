@@ -4,18 +4,21 @@ use super::{Coverage, DeviceUsage, LocalUsageData, SyncDevice, SyncState, UsageP
 use crate::model::{QuotaCycle, QuotaSnapshot, StoredUsageEvent, UsageSnapshot, local_day};
 use crate::reconcile::{self, SnapshotInput};
 use chrono::{Local, TimeZone};
+use events::EventIndex;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet, hash_map};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, hash_map};
+use std::sync::{Arc, Mutex};
+
+mod events;
 
 #[derive(Default)]
 struct DeviceRecords {
     device: Option<SyncDevice>,
     updated_at: Option<i64>,
     coverage: Vec<Coverage>,
-    events: Vec<StoredUsageEvent>,
 }
 
+#[cfg(test)]
 pub(super) fn build<'a>(
     local: &LocalUsageData,
     current: &SyncDevice,
@@ -24,6 +27,28 @@ pub(super) fn build<'a>(
     sync: SyncState,
     timezone: &impl TimeZone,
 ) -> UsagePresentation {
+    let docs: Vec<_> = documents.into_iter().collect();
+    build_indexed(
+        local,
+        current,
+        &docs,
+        entries,
+        sync,
+        timezone,
+        &mut ViewCache::default(),
+    )
+}
+
+fn build_indexed<'a>(
+    local: &LocalUsageData,
+    current: &SyncDevice,
+    documents: &[&DayDocument],
+    entries: impl IntoIterator<Item = &'a Entry>,
+    sync: SyncState,
+    timezone: &impl TimeZone,
+    cache: &mut ViewCache,
+) -> UsagePresentation {
+    let index = &mut cache.events;
     let mut devices = BTreeMap::<String, DeviceRecords>::new();
     let mut remote_quotas = Vec::new();
     let mut announced = BTreeMap::new();
@@ -40,26 +65,14 @@ pub(super) fn build<'a>(
         {
             device.coverage.push(upload.coverage);
         }
-        device.events.extend(
-            upload
-                .events
-                .iter()
-                .filter_map(|event| event.stored(timezone))
-                .filter(|event| {
-                    local.history_start <= event.occurred_at && event.occurred_at <= local.now
-                }),
-        );
         remote_quotas.extend(upload.quota_snapshots.iter().cloned());
     }
-    let own = devices.remove(&current.id).unwrap_or_default();
+    devices.remove(&current.id);
     // 本机投影已经按时间排序，并按当前时区标记日期；通常可以直接借用。
     let local_events = if local
         .events
         .is_sorted_by(|a, b| a.occurred_at <= b.occurred_at)
-        && local
-            .events
-            .iter()
-            .all(|e| local_day(e.occurred_at, timezone) == Some(e.local_day))
+        && reconcile::calendar_matches(&local.events, timezone)
     {
         Cow::Borrowed(local.events.as_slice())
     } else {
@@ -75,35 +88,20 @@ pub(super) fn build<'a>(
         events.sort_unstable_by(|a, b| a.occurred_at.total_cmp(&b.occurred_at));
         Cow::Owned(events)
     };
-    let mut compatible = true;
-    let combined_events = if own.events.is_empty() && devices.values().all(|d| d.events.is_empty())
-    {
-        None
+    if documents.is_empty() {
+        *index = EventIndex::default();
+        index.compatible = true;
     } else {
-        let local_signatures: HashSet<_> = local_events
-            .iter()
-            .map(|event| event.signature.as_slice())
-            .collect();
-        let overlapping_own = own
-            .events
-            .into_iter()
-            .filter(|event| local_signatures.contains(event.signature.as_slice()));
-        let own_events = unique_events(
-            local_events.iter().cloned().chain(overlapping_own),
-            false,
-            &mut compatible,
+        index.update(
+            &local_events,
+            cache.cached.as_ref().map(|prev| prev.events.as_slice()),
+            documents,
+            &current.id,
+            local.history_start..=local.now,
+            timezone,
         );
-        for device in devices.values_mut() {
-            device.events =
-                unique_events(std::mem::take(&mut device.events), false, &mut compatible);
-        }
-        let all_events = own_events.iter().cloned().chain(
-            devices
-                .values()
-                .flat_map(|device| device.events.iter().cloned()),
-        );
-        Some(unique_events(all_events, true, &mut compatible))
-    };
+    }
+    let compatible = index.compatible;
     let quota_history = merged_quota_history(local, remote_quotas);
     let reference = quota_history.iter().rev().find(|quota| {
         local
@@ -115,20 +113,57 @@ pub(super) fn build<'a>(
     let boundaries = reference.map_or_else(Vec::new, |quota| {
         reconcile::shared_cycles(quota, &quota_history)
     });
+    // 跨设备主动读数可能提供更严格的上界，合并后再校验本机补采记录。
+    let display_history = reference
+        .filter(|_| !local.session_hints.is_empty())
+        .map(|header| {
+            use crate::model::QuotaReading;
+            let mut readings: Vec<_> = quota_history
+                .iter()
+                .filter(|q| q.limit_id == header.limit_id)
+                .cloned()
+                .map(|quota| QuotaReading {
+                    quota,
+                    is_from_session: false,
+                })
+                .collect();
+            readings.extend(
+                local
+                    .session_hints
+                    .iter()
+                    .filter(|q| {
+                        q.limit_id == header.limit_id
+                            && q.fetched_at <= local.now
+                            && quota_history
+                                .binary_search_by(|a| {
+                                    a.fetched_at
+                                        .total_cmp(&q.fetched_at)
+                                        .then_with(|| a.limit_id.cmp(&q.limit_id))
+                                })
+                                .is_err()
+                    })
+                    .cloned()
+                    .map(|quota| QuotaReading {
+                        quota,
+                        is_from_session: true,
+                    }),
+            );
+            reconcile::reconciled_session_quota_history(readings)
+        });
     // 保留未同步时使用的本机口径和最新主动额度；日期和周期按当前查看端的时区重算。
     let shared_snapshot = |events: &[StoredUsageEvent]| {
         snapshot(
             local,
             events,
             reference,
-            &quota_history,
+            display_history.as_deref().unwrap_or(&quota_history),
             &boundaries,
             timezone,
         )
     };
     let local_snapshot = shared_snapshot(&local_events);
-    let combined_snapshot = if compatible && let Some(combined) = combined_events {
-        shared_snapshot(&combined)
+    let combined_snapshot = if compatible && !documents.is_empty() {
+        shared_snapshot(&index.combined)
     } else {
         local_snapshot.clone()
     };
@@ -137,13 +172,13 @@ pub(super) fn build<'a>(
         is_local: true,
         updated_at: Some(local.snapshot.last_updated_at),
         snapshot: local_snapshot,
-        coverage: local.coverage.into_iter().collect(),
+        coverage: local.verified_coverage().to_vec(),
     })
-    .chain(devices.into_values().map(|row| DeviceUsage {
+    .chain(devices.into_iter().map(|(id, row)| DeviceUsage {
         device: row.device.expect("all device rows have an identity"),
         is_local: false,
         updated_at: row.updated_at.map(|time| time as f64),
-        snapshot: shared_snapshot(&row.events),
+        snapshot: shared_snapshot(index.devices.get(&id).map_or(&[], Vec::as_slice)),
         coverage: merge_coverage(row.coverage),
     }))
     .collect();
@@ -299,16 +334,26 @@ pub struct RemoteSnapshot {
     current: SyncDevice,
     pub state: SyncState,
     rows: Vec<(Entry, Option<Arc<DayDocument>>)>,
+    cache: Arc<Mutex<ViewCache>>,
+}
+
+// 同一同步引擎发布的快照共用展示缓存。仅展示端持锁，HTTP 和 SQLite 操作都不持锁。
+#[derive(Default)]
+pub(super) struct ViewCache {
+    events: EventIndex,
     cached: Option<CombinedView>,
 }
 
 struct CombinedView {
     events: Arc<Vec<StoredUsageEvent>>,
     quotas: Arc<Vec<QuotaSnapshot>>,
+    hints: Arc<Vec<QuotaSnapshot>>,
     observed: f64,
     expires: f64,
     start: f64,
     result: UsagePresentation,
+    keys: Vec<(Entry, Option<Entry>)>,
+    zone: Option<chrono::FixedOffset>,
 }
 
 impl RemoteSnapshot {
@@ -316,30 +361,45 @@ impl RemoteSnapshot {
         current: SyncDevice,
         state: SyncState,
         rows: impl Iterator<Item = (Entry, Option<Arc<DayDocument>>)>,
+        cache: Arc<Mutex<ViewCache>>,
     ) -> Self {
         Self {
             current,
             state,
             rows: rows.collect(),
-            cached: None,
+            cache,
         }
     }
 
     pub fn presentation(&mut self, local: &LocalUsageData) -> UsagePresentation {
-        // 事件和额度观测均由本机投影共享。失效边界之外，即使数据未变也必须重算。
-        if let Some(cache) = self.cached.as_mut()
+        let mut memo = self.cache.lock().unwrap_or_else(|err| err.into_inner());
+        let zone = crate::model::instant(local.now).map(|t| *t.with_timezone(&Local).offset());
+        memo.cached = memo.cached.take().filter(|cache| {
+            cache.start == local.history_start
+                && cache.zone == zone
+                && cache.observed <= local.now
+                && local.now < cache.expires
+                && cache.result.snapshot.today.day == local.snapshot.today.day
+        });
+        let keys = self
+            .rows
+            .iter()
+            .map(|(entry, doc)| (entry.clone(), doc.as_ref().map(|d| d.entry())))
+            .collect::<Vec<_>>();
+        if let Some(cache) = memo.cached.as_mut()
             && Arc::ptr_eq(&cache.events, &local.events)
             && Arc::ptr_eq(&cache.quotas, &local.quota_history)
-            && cache.start == local.history_start
-            && cache.observed <= local.now
-            && local.now < cache.expires
+            && Arc::ptr_eq(&cache.hints, &local.session_hints)
+            && (cache.observed == local.now || cache.result.snapshot.can_advance_clock())
+            && cache.result.sync.awaiting_first_manifest == self.state.awaiting_first_manifest
+            && cache.keys == keys
         {
             let view = &mut cache.result;
             view.snapshot.advance_clock(cache.observed, local.now);
             for device in &mut view.devices {
                 device.snapshot.advance_clock(cache.observed, local.now);
                 if device.is_local {
-                    device.coverage = local.coverage.into_iter().collect();
+                    device.coverage = local.verified_coverage().to_vec();
                 }
             }
             view.sync = self.state.clone();
@@ -353,16 +413,18 @@ impl RemoteSnapshot {
             .rows
             .iter()
             .filter(|(entry, _)| first.is_none_or(|start| entry.day >= start));
-        let documents = rows.clone().filter_map(|(_, doc)| doc.as_deref());
-        let result = build(
+        let documents: Vec<_> = rows.clone().filter_map(|(_, doc)| doc.as_deref()).collect();
+        let result = build_indexed(
             local,
             &self.current,
-            documents.clone(),
+            &documents,
             rows.map(|(entry, _)| entry),
             self.state.clone(),
             &Local,
+            &mut memo,
         );
         let expires = documents
+            .into_iter()
             .flat_map(|doc| {
                 doc.upload
                     .events
@@ -380,9 +442,12 @@ impl RemoteSnapshot {
             .filter(|t| *t > local.now)
             .min_by(f64::total_cmp)
             .unwrap_or(f64::INFINITY);
-        self.cached = Some(CombinedView {
+        memo.cached = Some(CombinedView {
+            keys,
+            zone,
             events: local.events.clone(),
             quotas: local.quota_history.clone(),
+            hints: local.session_hints.clone(),
             observed: local.now,
             expires,
             start: local.history_start,

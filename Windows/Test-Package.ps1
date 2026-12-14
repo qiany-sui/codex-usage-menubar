@@ -1,6 +1,8 @@
 param(
     [Parameter(Mandatory)][string]$Executable,
-    [Parameter(Mandatory)][string]$Installer
+    [Parameter(Mandatory)][string]$Installer,
+    [Parameter(Mandatory)][string]$PreviousExecutable,
+    [Parameter(Mandatory)][string]$PreviousInstaller
 )
 
 $ErrorActionPreference = 'Stop'
@@ -65,10 +67,7 @@ function Get-InstalledProcesses {
         Where-Object { $_.Path -eq $installedApp }
 }
 
-try {
-    $logs = Join-Path $sandbox 'codex'
-    New-Item -ItemType Directory -Path (Join-Path $logs 'sessions') -Force | Out-Null
-    Write-Output 'Installing the NSIS package in a fresh directory.'
+function Install-UsageBuild([string]$setup, [string]$release) {
     $setupProcess = Start-Process -FilePath $setup -ArgumentList '/S', "/D=$install" -PassThru
     if (!$setupProcess.WaitForExit(120000) -or $setupProcess.ExitCode -ne 0) {
         throw 'Silent installation failed or timed out.'
@@ -81,8 +80,33 @@ try {
     }
     node (Join-Path $PSScriptRoot 'verify-installed.mjs') $release $installedApp
     if ($LASTEXITCODE -ne 0) { throw 'The installed executable differs from the expected NSIS build.' }
+}
 
-    Write-Output 'Starting the installed app and checking the window and database.'
+# 必须在主程序可以补启动助手之前验证安装器。短命的重复进程退出后再次核对同一个 PID。
+function Get-StableWatcher([int]$appId = 0) {
+    $deadline = (Get-Date).AddSeconds(20)
+    do {
+        $watchers = @(Get-InstalledProcesses | Where-Object { $_.Id -ne $appId })
+        if ($watchers.Count -eq 1 -and !$watchers[0].WaitForExit(1500)) {
+            $running = @(Get-InstalledProcesses | Where-Object { $_.Id -ne $appId })
+            if ($running.Count -eq 1 -and $running[0].Id -eq $watchers[0].Id) {
+                $details = Get-CimInstance Win32_Process -Filter "ProcessId = $($running[0].Id)"
+                if ($details.ExecutablePath -ne $installedApp -or $details.CommandLine -notmatch '\s--watch-codex\s*$') {
+                    throw 'Expected the installed watcher process with --watch-codex.'
+                }
+                return $running[0]
+            }
+        }
+        Start-Sleep -Milliseconds 250
+    } while ((Get-Date) -lt $deadline)
+    throw 'No stable single watcher at the installed path.'
+}
+
+$logs = Join-Path $sandbox 'codex'
+$database = Join-Path $appData 'usage.sqlite'
+$homeFile = Join-Path $appData 'codex-home.txt'
+$settings = Join-Path $appData 'sync-settings.json'
+function Start-UsagePanel {
     $start = [Diagnostics.ProcessStartInfo]::new($installedApp)
     $start.UseShellExecute = $false
     $start.Environment['CODEX_HOME'] = $logs
@@ -91,7 +115,6 @@ try {
     $start.Environment['WEBVIEW2_USER_DATA_FOLDER'] = Join-Path $sandbox 'webview'
     $process = [Diagnostics.Process]::Start($start)
 
-    $database = Join-Path $appData 'usage.sqlite'
     $deadline = (Get-Date).AddSeconds(45)
     do {
         $process.Refresh()
@@ -107,25 +130,72 @@ try {
         throw "Codex Usage startup timed out after 45 seconds (window created: $windowReady, database initialized: $databaseReady)."
     }
 
-    Write-Output 'Checking that the installed watcher stays single-instance.'
-    $control = [Diagnostics.ProcessStartInfo]::new($start.FileName)
+    return $process
+}
+
+function Uninstall-UsageBuild {
+    $uninstall = Join-Path $install 'uninstall.exe'
+    $removal = Start-Process -FilePath $uninstall -ArgumentList '/S' -PassThru
+    if (!$removal.WaitForExit(60000) -or $removal.ExitCode -ne 0) { throw 'Silent uninstall failed.' }
+    $deadline = (Get-Date).AddSeconds(25)
+    while (((Get-RegisteredWatcher) -or (Test-Path -LiteralPath $installedApp)) -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 250
+    }
+    if ((Get-RegisteredWatcher) -or (Test-Path -LiteralPath $installedApp)) {
+        throw 'Uninstall left a registration or executable behind.'
+    }
+}
+
+function Assert-UsageRecord {
+    node (Join-Path $PSScriptRoot 'verify-usage.mjs') $database
+    if ($LASTEXITCODE -ne 0) { throw 'Missing or duplicated usage after installation.' }
+}
+
+try {
+    New-Item -ItemType Directory -Path (Join-Path $logs 'sessions') -Force | Out-Null
+    Write-Output 'Fresh install: checking installer-started watcher without running the panel.'
+    Install-UsageBuild $setup $release
+    $fresh = Get-StableWatcher
+    Uninstall-UsageBuild
+    if (!$fresh.WaitForExit(5000)) { throw 'The first uninstall left the watcher running.' }
+
+    Write-Output 'Installing the previous build and recording synthetic usage and preferences.'
+    Install-UsageBuild $PreviousInstaller $PreviousExecutable
+    $oldWatcher = Get-StableWatcher
+    New-Item -ItemType Directory -Path $appData -Force | Out-Null
+    [IO.File]::WriteAllText($homeFile, $logs)
+    $sample = Join-Path $logs 'sessions/upgrade.jsonl'
+    $timestamp = [DateTime]::UtcNow.AddMinutes(-1).ToString('o')
+    $record = '{"timestamp":"' + $timestamp + '","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":314,"cached_input_tokens":20,"output_tokens":15}}}}'
+    [IO.File]::WriteAllText($sample, "$record`n")
+    $oldPanel = Start-UsagePanel
+    if ((Get-StableWatcher $oldPanel.Id).Id -ne $oldWatcher.Id) { throw 'Previous watcher was replaced.' }
+    Assert-UsageRecord
+    $settingsHash = (Get-FileHash -LiteralPath $settings).Hash
+    if ($oldWatcher.HasExited -or $oldPanel.HasExited) { throw 'Previous processes exited before upgrade.' }
+
+    Write-Output 'Upgrading in place while the previous app and watcher are running.'
+    Install-UsageBuild $setup $release
+    if (!$oldWatcher.WaitForExit(5000) -or !$oldPanel.WaitForExit(5000)) {
+        throw 'Previous processes survived the upgrade.'
+    }
+    $watcher = Get-StableWatcher
+    Assert-UsageRecord
+    if ((Get-FileHash -LiteralPath $settings).Hash -ne $settingsHash -or [IO.File]::ReadAllText($homeFile) -ne $logs) {
+        throw 'Upgrade changed the device identity or Codex Home preference.'
+    }
+    # 移走样本，避免重新索引掩盖升级中的丢失。
+    Move-Item -LiteralPath $sample -Destination $sandbox
+    Write-Output 'Starting the upgraded app and checking the window, database and watcher.'
+    $process = Start-UsagePanel
+    if ((Get-StableWatcher $process.Id).Id -ne $watcher.Id) {
+        throw 'The app replaced the installer-started watcher.'
+    }
+
+    $control = [Diagnostics.ProcessStartInfo]::new($installedApp)
     $control.UseShellExecute = $false
     $control.CreateNoWindow = $true
     $control.Arguments = '--watch-codex'
-    # 安装钩子及应用均可能发起启动，先等待短命的重复进程退出。
-    $deadline = (Get-Date).AddSeconds(15)
-    do {
-        $watchers = @(Get-InstalledProcesses | Where-Object { $_.Id -ne $process.Id })
-        if ($watchers.Count -eq 1) {
-            $candidate = $watchers[0]
-            if (!$candidate.WaitForExit(1500)) {
-                $watcher = $candidate
-                break
-            }
-        }
-        Start-Sleep -Milliseconds 250
-    } while ((Get-Date) -lt $deadline)
-    if (!$watcher) { throw 'The installed companion did not start as a single instance.' }
     $duplicate = [Diagnostics.Process]::Start($control)
     if (!$duplicate.WaitForExit(5000) -or $duplicate.ExitCode -ne 0) {
         throw 'A second companion watcher did not exit cleanly.'
@@ -140,18 +210,12 @@ try {
     if (!$process.WaitForExit(5000) -or !$watcher.WaitForExit(5000)) {
         throw 'A Codex Usage process remained after the shutdown request.'
     }
-    Write-Output 'Checking silent uninstall and login command removal.'
-    $uninstall = Join-Path $install 'uninstall.exe'
-    $removal = Start-Process -FilePath $uninstall -ArgumentList '/S' -PassThru
-    if (!$removal.WaitForExit(60000) -or $removal.ExitCode -ne 0) { throw 'Silent uninstall failed.' }
-    $deadline = (Get-Date).AddSeconds(25)
-    while (((Get-RegisteredWatcher) -or (Test-Path -LiteralPath $installedApp)) -and (Get-Date) -lt $deadline) {
-        Start-Sleep -Milliseconds 250
+    Assert-UsageRecord
+    if ((Get-FileHash -LiteralPath $settings).Hash -ne $settingsHash -or [IO.File]::ReadAllText($homeFile) -ne $logs) {
+        throw 'The upgraded app did not preserve preferences.'
     }
-    if ((Get-RegisteredWatcher) -or (Test-Path -LiteralPath $installedApp)) {
-        throw 'Uninstall left a registration or executable behind.'
-    }
-    Write-Output 'Verified NSIS install, executable hash, login registration, window, database, singleton, graceful exit and uninstall.'
+    Uninstall-UsageBuild
+    Write-Output 'Verified fresh install, watcher handover, in-place upgrade, preferences, usage, window, graceful exit and uninstall.'
 } catch {
     # 安装器也会创建助手，某个早期断言失败时它还没被测试脚本接管。
     # 只收尾这次安装的进程，让原始错误传给 CI。失败的临时目录随一次性 runner 回收。

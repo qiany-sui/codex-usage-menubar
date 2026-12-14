@@ -85,14 +85,10 @@ pub(super) fn worker(
                 let _ = reply.send(sync.settings());
                 continue;
             }
-            Some(Request::SaveSyncSettings(settings, reply)) => {
-                let result = sync.save(settings);
-                let saved = result.is_ok();
-                let _ = reply.send(result);
-                if saved {
-                    manual = None;
-                    republish(&app, &desktop, &mut core, &mut sync, clock, Some(true));
-                }
+            Some(Request::ApplySyncSettings(settings, reply)) => {
+                let _ = reply.send(Ok(sync.apply_saved(settings)));
+                manual = None;
+                republish(&app, &desktop, &mut core, &mut sync, clock, Some(true));
                 continue;
             }
             Some(Request::Home(path)) => {
@@ -106,13 +102,8 @@ pub(super) fn worker(
                             sync.invalidate();
                             Some((RefreshReason::Manual, None))
                         }
-                        Err(_) => {
-                            desktop.show_error(
-                                &app,
-                                Some(core),
-                                "请选择包含 sessions 或 archived_sessions 的可读目录。",
-                                false,
-                            );
+                        Err(message) => {
+                            desktop.show_error(&app, Some(core), message, false);
                             None
                         }
                     },
@@ -219,16 +210,28 @@ fn open_service(
         .map(|service| service.with_quit_signal(quitting.clone()))
 }
 
-fn select_home(preference: &Path, core: &mut UsageService, path: PathBuf) -> Result<()> {
-    let text = path.to_str().context("invalid Codex Home path")?;
-    anyhow::ensure!(
-        UsageService::valid_selected_home(&path),
-        "invalid Codex Home"
-    );
+fn select_home(
+    preference: &Path,
+    core: &mut UsageService,
+    path: PathBuf,
+) -> Result<(), &'static str> {
+    const INVALID: &str = "请选择包含 sessions 或 archived_sessions 的可读目录。";
+    let text = path.to_str().ok_or(INVALID)?;
+    match usage_core::service::session_roots(&path) {
+        Err("sessions") => {
+            return Err("无法扫描 sessions，请使用可读的普通目录，不能使用链接或联接点。");
+        }
+        Err(_) => {
+            return Err("无法扫描 archived_sessions，请使用可读的普通目录，不能使用链接或联接点。");
+        }
+        Ok(roots) if roots.is_empty() || !path.is_absolute() => return Err(INVALID),
+        Ok(_) => (),
+    }
     let temporary = preference.with_extension("tmp");
-    fs::write(&temporary, text)?;
-    fs::rename(temporary, preference)?;
-    core.select_home(path)
+    fs::write(&temporary, text)
+        .and_then(|_| fs::rename(temporary, preference))
+        .map_err(|_| "无法保存 Codex Home，请检查应用数据目录。")?;
+    core.select_home(path).map_err(|_| INVALID)
 }
 
 pub(super) fn codex_home_text(core: &UsageService) -> Option<String> {
@@ -309,8 +312,14 @@ fn publish_current(
     transfer: Option<bool>,
 ) -> bool {
     let codex_home = codex_home_text(core);
+    let local = core.local_usage(clock);
     let message = if codex_home.is_none() {
         Some("未找到 Codex Home。".into())
+    } else if local.as_ref().is_ok_and(|data| {
+        data.failed_sources
+            .contains(&usage_core::model::FailureSource::SessionIndexing)
+    }) {
+        Some("本机日志尚未完整读取，当前用量可能不全。".into())
     } else if !core.has_server() {
         Some("官方额度暂不可用，继续显示已记录用量。".into())
     } else if snapshot.quota.is_none() {
@@ -334,14 +343,14 @@ fn publish_current(
         );
         succeeded
     };
-    if !sync.enabled() {
-        return publish(sync.local(snapshot, None));
-    }
-    let Ok(local) = core.local_usage(clock) else {
+    let Ok(local) = local else {
         let mut presentation = sync.local(snapshot, None);
-        presentation.sync.error = Some("无法读取待同步的用量，请点击刷新重试。".into());
+        presentation.sync.error = Some("无法读取本机用量，请点击刷新重试。".into());
         return publish(presentation);
     };
+    if !sync.enabled() {
+        return publish(sync.local(local.snapshot.clone(), Some(&local)));
+    }
     if let Some(manual) = transfer
         && !desktop.quitting.load(Ordering::Acquire)
     {

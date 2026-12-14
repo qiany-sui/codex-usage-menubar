@@ -48,8 +48,8 @@ export function usageView(state) {
               <span class="today-quota-label">当日额度消耗<i class="chevron" aria-hidden="true"></i></span>${dayQuota(today)}
             </button>
           </div>
-          ${visible ? usageMetrics(today.localUsage, true) : ""}
-          ${hasModels ? models(today.modelUsage, true) : ""}
+          ${visible ? usageMetrics(today.localUsage, today.reading, true) : ""}
+          ${hasModels ? models(today, true) : ""}
         </section>
         ${deviceSection("同步设备", "day", today.day, today)}
         ${cycleSummary(currentCycle)}
@@ -62,13 +62,13 @@ export function usageView(state) {
     if (!days.length) return '<p class="empty">暂无趋势数据</p>';
     const known = days.filter(totalVisible);
     const visible = known.length > 0;
-    const complete = known.length === days.length;
+    const complete = known.length === 7 && known.every((day) => day.reading.coverage === "complete");
     const largest = visible ? Math.max(1, ...known.map((day) => day.displayedTokens)) : 1;
     const total = visible ? known.reduce((sum, day) => sum + day.displayedTokens, 0) : 0;
     return `<div class="page-scroll" data-scroll>
       <section class="card trend-summary">
         ${visible ? `<div class="section-heading">
-          <div><h2>${configured() ? "7 天已记录合计" : "7 天本机合计"}</h2>${tokenButton(total, { className: "today-value" })}</div>
+          <div><h2>${configured() ? "7 天已记录合计" : "7 天本机合计"}</h2>${total > 0 || complete ? tokenButton(total, { className: "today-value" }) : "<strong>—</strong>"}</div>
           <div class="trend-average"><small>日均 Token</small><strong>${complete ? compact(Math.trunc(total / days.length)) : "—"}</strong></div>
         </div>
         <div class="trend-chart" role="group" aria-label="最近 7 天 Token">
@@ -161,10 +161,10 @@ export function usageView(state) {
     const shown = entry ? deviceReading(entry, day) : { visible: totalVisible(day) };
     return `<section class="card detail-section detail-hero">
       ${detailTotal(day.displayedTokens, entry ? "设备记录" : totalStatus(day.status), shown)}
-      ${shown.visible ? usageMetrics(day.localUsage, true) : ""}
+      ${shown.visible ? usageMetrics(day.localUsage, day.reading, true) : ""}
     </section>
     ${entry ? "" : dayConsumption(day)}
-    ${shown.visible && day.modelUsage?.length ? `<section class="card detail-section"><h3>模型分布</h3>${models(day.modelUsage, false)}</section>` : ""}
+    ${shown.visible && day.modelUsage?.length ? `<section class="card detail-section"><h3>模型分布</h3>${models(day, false)}</section>` : ""}
     ${entry ? "" : deviceSection("设备分项", "day", day.day, day)}`;
   }
 
@@ -175,7 +175,7 @@ export function usageView(state) {
       <p class="cycle-dates">${time(cycle.startsAt, fullDate)} 至 ${time(cycle.endsAt, fullDate)}
         ${cycle.boundaryIsEstimated ? recordHelp("boundary") : ""}</p>
       ${detailTotal(cycle.displayedTokens, entry ? "设备记录" : totalStatus(cycle.status), shown)}
-      ${entry ? "" : cycleQuota(cycle, true)}${shown.visible ? usageMetrics(cycle.usage) : ""}
+      ${entry ? "" : cycleQuota(cycle, true)}${shown.visible ? usageMetrics(cycle.usage, cycle.reading) : ""}
     </section>
     ${entry ? "" : deviceSection("设备分项", "cycle", cycle.startsAt, cycle)}
     ${cycle.dailyUsage?.length && (entry || shown.visible) ? `<section class="card detail-section">

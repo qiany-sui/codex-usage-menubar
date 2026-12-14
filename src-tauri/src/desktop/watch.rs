@@ -1,13 +1,12 @@
 use anyhow::Result;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use usage_core::service::SESSION_DIRECTORIES;
+use usage_core::service::session_roots;
 
 #[derive(Default)]
 struct Changes {
@@ -66,14 +65,10 @@ impl SessionWatch {
     }
 
     pub(super) fn ensure(&mut self, home: Option<PathBuf>) {
-        let paths: Vec<_> = home
-            .iter()
-            .flat_map(|home| SESSION_DIRECTORIES.map(|dir| home.join(dir)))
-            .filter(|path| {
-                fs::symlink_metadata(path)
-                    .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
-            })
-            .collect();
+        let paths = home
+            .as_deref()
+            .and_then(|home| session_roots(home).ok())
+            .unwrap_or_default();
         let retry = self.failed.swap(false, Ordering::AcqRel);
         if !retry && self.active.as_ref().is_some_and(|(old, _)| *old == paths) {
             return;

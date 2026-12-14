@@ -464,6 +464,25 @@ impl Store {
             quota_removed += statement.execute(params![limit_id, events_before, predecessor])?;
         }
         drop(statement);
+        if removed > 0 {
+            // 与裁剪原子提交。即便旧日志已移走，回拨重启后也不能重新宣称这段历史完整。
+            tx.execute(
+                "INSERT INTO usage_retention (id,retained_since) VALUES (1,?)
+                 ON CONFLICT(id) DO UPDATE SET retained_since=MAX(retained_since,excluded.retained_since)",
+                [events_before],
+            )?;
+        }
+        // 只回收由新索引建立且不再持有任何贡献的游标，保留旧 v3 和待修复的检查点。
+        tx.execute_batch(
+            "DELETE FROM file_cursors WHERE path_hash IN (
+                SELECT c.path_hash FROM session_checkpoints c WHERE c.invalid=0
+                AND NOT EXISTS (SELECT 1 FROM event_origins o WHERE o.path_hash=c.path_hash)
+                AND NOT EXISTS (SELECT 1 FROM session_quota_origins o WHERE o.path_hash=c.path_hash)
+            );
+            DELETE FROM session_checkpoints WHERE NOT EXISTS (
+                SELECT 1 FROM file_cursors f WHERE f.path_hash=session_checkpoints.path_hash
+            );",
+        )?;
         tx.commit()?;
         if removed != 0 {
             self.revision.events += 1;

@@ -176,15 +176,13 @@ fn reconcile_cycle(
     };
     let mut local_by_day = BTreeMap::new();
     let mut local_total = TokenBreakdown::default();
-    let mut stored_days_match_calendar = true;
-    for event in cycle_events(original, events) {
+    let rows = cycle_events(original, events);
+    for event in rows {
         let usage = local_by_day
             .entry(event.local_day)
             .or_insert_with(TokenBreakdown::default);
         *usage = usage.saturating_add(event.usage);
         local_total = local_total.saturating_add(event.usage);
-        stored_days_match_calendar &=
-            local_day(event.occurred_at, timezone) == Some(event.local_day);
     }
     if local_total != cycle.usage {
         return cycle;
@@ -237,7 +235,7 @@ fn reconcile_cycle(
         .copied()
         .fold(0, i64::saturating_add);
     // 原记录的日期可能来自旧时区，无法按当天时区分配时保留汇总。
-    let has_daily_usage = stored_days_match_calendar
+    let has_daily_usage = calendar_matches(rows, timezone)
         && daily_usage
             .iter()
             .map(|day| day.displayed_tokens)
@@ -247,14 +245,22 @@ fn reconcile_cycle(
     cycle
 }
 
-fn cycle_events<'a>(
-    cycle: &QuotaCycle,
-    events: &'a [StoredUsageEvent],
-) -> impl Iterator<Item = &'a StoredUsageEvent> + use<'a> {
+// 有序事件同一自然日只检查首尾，避免在每个设备、合计和周期上逐条重复转换时区。
+pub(crate) fn calendar_matches(events: &[StoredUsageEvent], timezone: &impl TimeZone) -> bool {
+    events
+        .chunk_by(|a, b| a.local_day == b.local_day)
+        .all(|group| {
+            let day = group[0].local_day;
+            local_day(group[0].occurred_at, timezone) == Some(day)
+                && local_day(group[group.len() - 1].occurred_at, timezone) == Some(day)
+        })
+}
+
+fn cycle_events<'a>(cycle: &QuotaCycle, events: &'a [StoredUsageEvent]) -> &'a [StoredUsageEvent] {
     // 数据库读取和设备合并均按时间排序。每个周期只遍历左闭右开的事件切片。
     let end = events.partition_point(|e| e.occurred_at < cycle.ends_at);
     let start = events[..end].partition_point(|e| e.occurred_at < cycle.starts_at);
-    events[start..end].iter()
+    &events[start..end]
 }
 
 pub(crate) fn day_start(day: NaiveDate, timezone: &impl TimeZone) -> Option<Timestamp> {

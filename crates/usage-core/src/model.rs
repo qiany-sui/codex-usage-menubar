@@ -125,28 +125,18 @@ pub struct QuotaConsumptionSegment {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Recording {
-    #[default]
     Complete,
     Partial,
+    #[default]
     Missing,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenReading {
     pub coverage: Recording,
     pub visible: bool,
     pub duplicate_tokens: i64,
-}
-
-impl Default for TokenReading {
-    fn default() -> Self {
-        Self {
-            coverage: Recording::Complete,
-            visible: true,
-            duplicate_tokens: 0,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -276,12 +266,41 @@ pub struct LocalUsageData {
     pub snapshot: UsageSnapshot,
     pub events: Arc<Vec<StoredUsageEvent>>,
     pub quota_history: Arc<Vec<QuotaSnapshot>>,
+    // 仅供本机展示，上传始终只读 quota_history 中的主动采样。
+    pub(crate) session_hints: Arc<Vec<QuotaSnapshot>>,
     pub failed_sources: HashSet<FailureSource>,
     pub coverage: Option<Coverage>,
+    // 完整扫描失败时只使用本轮能够单独确认的范围，不沿用上次扫描来证明当前文件完整。
+    pub(crate) verified_ranges: Vec<Coverage>,
     pub history_start: Timestamp,
 }
 
+impl LocalUsageData {
+    pub(crate) fn scan_failed(&self) -> bool {
+        self.failed_sources
+            .contains(&FailureSource::SessionIndexing)
+    }
+
+    pub(crate) fn verified_coverage(&self) -> &[Coverage] {
+        if self.scan_failed() {
+            &self.verified_ranges
+        } else {
+            self.coverage.as_slice()
+        }
+    }
+}
+
 impl UsageSnapshot {
+    pub(crate) fn can_advance_clock(&self) -> bool {
+        // 零点或重置瞬间还没有当前分段，下一帧必须重新生成明细。
+        self.current_cycle.as_ref().is_none_or(|cycle| {
+            cycle
+                .daily_usage
+                .as_ref()
+                .is_some_and(|days| days.last().is_some_and(|d| d.day == self.today.day))
+        })
+    }
+
     // 仅在没有新增观测、跨日、重置或过期的区间内移动当前分段的右端点。
     pub(crate) fn advance_clock(&mut self, previous: Timestamp, now: Timestamp) {
         for day in std::iter::once(&mut self.today).chain(self.recent_days.last_mut()) {

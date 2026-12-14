@@ -28,11 +28,20 @@ pub struct UsagePresentation {
 
 impl UsagePresentation {
     pub fn local(snapshot: UsageSnapshot) -> Self {
-        Self {
+        Self::local_scan(snapshot, None)
+    }
+
+    pub fn local_scan(
+        snapshot: UsageSnapshot,
+        data: Option<&crate::model::LocalUsageData>,
+    ) -> Self {
+        let mut view = Self {
             snapshot,
             devices: Vec::new(),
             sync: SyncState::default(),
             combined_available: false,
-        }
+        };
+        view.refresh_readings(data, &chrono::Local);
+        view
     }
 }

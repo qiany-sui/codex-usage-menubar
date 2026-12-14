@@ -397,3 +397,29 @@ fn active_quota_identity_prevents_silent_replacement_at_the_same_time() -> Resul
     assert_eq!(store.latest_quota()?, Some(first));
     Ok(())
 }
+
+#[test]
+fn rewritten_file_removes_only_its_own_session_quota() -> Result<()> {
+    let mut store = Store::open(Path::new(":memory:"))?;
+    let first = cursor();
+    let other = FileCursor {
+        path_hash: vec![2; 32],
+        ..first.clone()
+    };
+    store.ingest(
+        &[],
+        &[quota(91., 2.), quota(92., 3.), quota(93., 4.)],
+        &first,
+    )?;
+    store.ingest(&[], &[quota(92., 3.)], &other)?;
+    store.save_quota(&quota(93., 5.))?;
+    let checkpoint = store.session_checkpoint(&first.path_hash)?.unwrap();
+    store.ingest_session(&[], &Default::default(), &[], &first, &checkpoint, true)?;
+    let readings = store.quota_readings(200., "codex")?;
+    assert_eq!(
+        readings.iter().map(|r| r.quota.clone()).collect::<Vec<_>>(),
+        [quota(92., 3.), quota(93., 5.)]
+    );
+    assert!(!readings[1].is_from_session);
+    Ok(())
+}

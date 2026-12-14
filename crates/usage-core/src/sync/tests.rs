@@ -60,7 +60,9 @@ fn local(events: Vec<StoredUsageEvent>, quota: Option<QuotaSnapshot>) -> LocalUs
         ),
         events: Arc::new(events),
         quota_history: Arc::new(quota.into_iter().collect()),
+        session_hints: Arc::default(),
         failed_sources: Default::default(),
+        verified_ranges: Vec::new(),
         coverage: Some(Coverage {
             from_ms: DAY_START,
             to_ms: (NOW * 1000.0) as i64,
@@ -1356,6 +1358,480 @@ fn only_changed_utc_days_are_rehashed_and_coverage_only_keeps_quota() -> anyhow:
             .error
             .as_deref()
             .is_some_and(|e| e.contains("conflict"))
+    );
+    Ok(())
+}
+
+fn indexed_record(ms: i64, n: i64) -> String {
+    json!({"timestamp":chrono::DateTime::from_timestamp_millis(ms).unwrap().to_rfc3339(),
+        "type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{
+        "input_tokens":n,"cached_input_tokens":0,"output_tokens":0}}}})
+    .to_string()
+        + "\n"
+}
+
+#[test]
+fn invalid_historical_day_does_not_block_clean_days_or_report_full_success() -> anyhow::Result<()> {
+    use crate::service::{RefreshReason, UsageService};
+    use std::fs;
+    let root = tempfile::tempdir()?;
+    let sessions = root.path().join("sessions");
+    fs::create_dir(&sessions)?;
+    let record = indexed_record;
+    let bad_time = DAY_START - 11 * protocol::DAY_MS;
+    let day = utc_day(DAY_START).unwrap();
+    let bad = utc_day(bad_time).unwrap();
+    let open = || {
+        UsageService::open(
+            &root.path().join("local.db"),
+            root.path().into(),
+            Some(root.path().into()),
+        )
+    };
+    fs::write(sessions.join("old.jsonl"), record(bad_time, -1))?;
+    let good = sessions.join("today.jsonl");
+    fs::write(&good, record(DAY_START + 1000, 230))?;
+    let service_data = || -> anyhow::Result<_> {
+        let mut service = open()?;
+        service.refresh(RefreshReason::SessionsChanged, NOW, |_| {})?;
+        service.local_usage(NOW)
+    };
+    let device = device(MAC_ID);
+    let mut out = outbox::Outbox::default();
+    let initial = service_data()?;
+    out.prepare(&initial, &device)?;
+    assert!(initial.coverage.is_none());
+    assert!(out.days.contains_key(&day));
+    assert!(!out.days.contains_key(&bad));
+    fs::write(
+        &good,
+        record(DAY_START + 1000, 230) + &record(DAY_START + 2000, 400),
+    )?;
+    let next = service_data()?;
+    out.prepare(&next, &device)?;
+    let batch = out.document(&device, day, &out.days[&day], false);
+    assert_eq!(
+        batch.events.iter().map(|e| e.input_tokens).sum::<i64>(),
+        400
+    );
+    assert!(!out.days.contains_key(&bad));
+    let server = Fixture::start()?;
+    let mut engine = server.open(root.path(), device.clone())?;
+    engine.sync(&next, NOW);
+    let status = engine.state();
+    assert_eq!(status.error, None);
+    assert!(status.upload_blocked);
+    assert_eq!(status.last_manifest_at, Some(NOW));
+    assert_eq!(status.last_success_at, None);
+    {
+        let server = server.state.lock().unwrap();
+        assert_eq!(
+            server.days[&(MAC_ID.into(), day)]
+                .upload
+                .events
+                .iter()
+                .map(|e| e.input_tokens)
+                .sum::<i64>(),
+            400
+        );
+        assert!(!server.days.contains_key(&(MAC_ID.into(), bad)));
+    }
+    fs::write(sessions.join("old.jsonl"), record(bad_time, 10))?;
+    let repaired = service_data()?;
+    out.prepare(&repaired, &device)?;
+    assert!(out.days.contains_key(&bad));
+    engine.sync(&repaired, NOW + 1.);
+    assert_eq!(engine.state().last_success_at, Some(NOW + 1.));
+    assert!(!engine.state().upload_blocked);
+    Ok(())
+}
+
+#[test]
+fn disk_cache_expires_only_after_success_and_preserves_unacknowledged_uploads() -> anyhow::Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("cache.sqlite");
+    let mut cache = cache::Cache::open(&path)?;
+    let day = utc_day(DAY_START).unwrap();
+    for id in [WIN_ID, MAC_ID] {
+        let mut document = doc(id, vec![event(1, 100, 45, None)], vec![]);
+        document.revision = document.upload.fingerprint()?;
+        let entry = document.entry();
+        let raw = serde_json::to_vec(&document)?;
+        cache.save_document(document, &entry, &raw)?;
+    }
+    let pending = (MAC_ID.to_owned(), day);
+    cache.update_upload_queue(MAC_ID, std::iter::empty(), [&pending])?;
+    let db = rusqlite::Connection::open(&path)?;
+    let count = || {
+        db.query_row(
+            "SELECT COUNT(*) FROM days WHERE document IS NOT NULL",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    // 光是改变查询范围不能回收离线缓存。
+    cache.load_window(day.succ_opt().unwrap())?;
+    assert_eq!(count()?, 2);
+    cache.finish_transfer(None)?;
+    assert!(cache.last_success.is_none());
+    assert_eq!(count()?, 1);
+    assert_eq!(
+        db.query_row("SELECT device FROM days", [], |r| r.get::<_, String>(0))?,
+        MAC_ID
+    );
+    cache.load_window(day)?;
+    let mut returned = doc(WIN_ID, vec![event(1, 100, 45, None)], vec![]);
+    returned.revision = returned.upload.fingerprint()?;
+    let entry = returned.entry();
+    let raw = serde_json::to_vec(&returned)?;
+    cache.save_entries(day, [entry.clone()])?;
+    cache.save_document(returned, &entry, &raw)?;
+    cache.save_entries(day, [])?;
+    cache.finish_transfer(Some(NOW + 1.))?;
+    assert_eq!(cache.last_success, Some(NOW + 1.));
+    assert_eq!(count()?, 1);
+    // 清单中被移除的分片若以原版本重新出现，必须重新取得正文并持久化。
+    cache.save_entries(day, [entry.clone()])?;
+    assert!(cache.days[&entry.key()].document.is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "run with cargo test --release -p usage-core --lib paired_refresh_cost -- --ignored --nocapture"]
+fn paired_refresh_cost() -> anyhow::Result<()> {
+    use crate::service::{RefreshReason, UsageService};
+    use crate::store::Store;
+    use std::{fs, hint::black_box, time::Instant};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::create_dir(root.join("sessions"))?;
+    let db = root.join("usage.sqlite");
+    let events: Vec<_> = (0u64..50000)
+        .map(|i| {
+            let mut row = event(1, 3_599_000 - i as i64 * 80_000, 30, Some("synthetic"));
+            row.signature = i.to_be_bytes().repeat(4);
+            row
+        })
+        .collect();
+    let mut store = Store::open(&db)?;
+    store.insert(&events)?;
+    store.save_quota(&QuotaSnapshot {
+        limit_id: "codex".into(),
+        used_percent: 10.,
+        window_duration_minutes: 10080,
+        starts_at: NOW - 86400.,
+        resets_at: NOW + 518400.,
+        fetched_at: NOW - 30.,
+    })?;
+    drop(store);
+    let file = root.join("sessions/live.jsonl");
+    let mut writer = fs::File::create(&file)?;
+    let mut service = UsageService::open(&db, root.into(), Some(root.into()))?;
+    service.refresh(RefreshReason::SessionsChanged, NOW, |_| {})?;
+    let mut data = service.local_usage(NOW)?;
+    let url = "http://127.0.0.1";
+    let cfg = SyncConfig::new(url, device(MAC_ID))?;
+    let cache_root = root.join("cache");
+    drop(SyncEngine::open(&cache_root, cfg.clone(), MAC_ID.into())?);
+    let path = fs::read_dir(cache_root)?.next().unwrap()?.path();
+    let mut cache = cache::Cache::open(&path)?;
+    let mut docs = vec![];
+    for id in [MAC_ID, WIN_ID] {
+        if id == WIN_ID {
+            for event in Arc::make_mut(&mut data.events) {
+                event.signature[0] ^= 0xff;
+            }
+        }
+        let mut out = outbox::Outbox::default();
+        out.prepare(&data, &device(id))?;
+        for (&day, batch) in &out.days {
+            let upload = out.document(&device(id), day, batch, false);
+            docs.push(DayDocument {
+                revision: upload.fingerprint()?,
+                upload,
+                updated_at: NOW as i64,
+            });
+        }
+    }
+    cache.save_entries(docs[0].upload.day, docs.iter().map(DayDocument::entry))?;
+    for doc in docs {
+        let raw = serde_json::to_vec(&doc)?;
+        cache.save_document(doc.clone(), &doc.entry(), &raw)?;
+    }
+    drop(cache);
+    drop(data);
+    let mut engine = SyncEngine::open(&root.join("cache"), cfg, MAC_ID.into())?;
+    let mut remote = engine.remote_snapshot(&service.local_usage(NOW)?);
+    let first = remote.presentation(&service.local_usage(NOW)?);
+    assert_eq!(first.devices.len(), 2);
+    assert!(first.combined_available);
+    assert_eq!(
+        first.snapshot.today.displayed_tokens,
+        first.devices[0].snapshot.today.displayed_tokens * 2
+    );
+    for phase in ["warm", "new snapshot", "append"] {
+        let mut totals = vec![];
+        let mut merges = vec![];
+        for i in 0..12 {
+            let timer = Instant::now();
+            if phase == "append" {
+                let stamp = chrono::DateTime::from_timestamp_millis(
+                    (NOW * 1000.) as i64 - 60000 + i * 1000,
+                )
+                .unwrap();
+                writeln!(
+                    writer,
+                    "{}",
+                    json!({"type":"event_msg","timestamp":stamp.to_rfc3339(),"payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":23,"cached_input_tokens":8,"output_tokens":5}}}})
+                )?;
+                service.refresh_files(std::slice::from_ref(&file), NOW)?;
+            }
+            let local = service.local_usage(NOW)?;
+            let split = Instant::now();
+            if phase == "new snapshot" {
+                remote = engine.remote_snapshot(&local);
+            }
+            let view = black_box(remote.presentation(&local));
+            let end = Instant::now();
+            assert_eq!(
+                view.snapshot.today.displayed_tokens,
+                first.snapshot.today.displayed_tokens
+                    + if phase == "append" { (i + 1) * 28 } else { 0 }
+            );
+            if i >= 2 {
+                totals.push(end - timer);
+                merges.push(end - split);
+            }
+        }
+        let median = |mut s: Vec<Duration>| {
+            s.sort_unstable();
+            (s[4] + s[5]).as_secs_f64() * 500.
+        };
+        println!(
+            "paired 50k x 2 {phase} median total {:.3} ms merge {:.3} ms",
+            median(totals),
+            median(merges)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn incremental_aggregates_match_cold_views_after_late_changes_removal_and_conflicts()
+-> anyhow::Result<()> {
+    let memo = Arc::default();
+    let key = |id, events: Vec<StoredUsageEvent>, offset: i64| -> anyhow::Result<_> {
+        let mut day = doc(id, events, vec![]);
+        day.upload.day = utc_day(DAY_START + offset).unwrap();
+        day.upload.coverage.from_ms += offset;
+        day.upload.coverage.to_ms += offset;
+        day.revision = day.upload.fingerprint()?;
+        Ok(day)
+    };
+    let prior = key(
+        WIN_ID,
+        vec![event(1, -protocol::DAY_MS + 5, 50, None)],
+        -protocol::DAY_MS,
+    )?;
+    let today = key(WIN_ID, vec![event(2, 45, 100, None)], 0)?;
+    let mut data = local(
+        vec![
+            event(3, -protocol::DAY_MS + 77, 65, None),
+            event(4, 50, 120, None),
+        ],
+        None,
+    );
+    let check = |data: &LocalUsageData, docs: Vec<&DayDocument>| -> anyhow::Result<_> {
+        let rows = || {
+            docs.iter()
+                .map(|d| (d.entry(), Some(Arc::new((*d).clone()))))
+        };
+        let render = |cache| {
+            RemoteSnapshot::new(device(MAC_ID), SyncState::default(), rows(), cache)
+                .presentation(data)
+        };
+        let incremental = render(Arc::clone(&memo));
+        let cold = render(Default::default());
+        assert_eq!(
+            serde_json::to_value(&incremental)?,
+            serde_json::to_value(cold)?
+        );
+        Ok(incremental)
+    };
+    assert!(check(&data, vec![&prior, &today])?.combined_available);
+    Arc::make_mut(&mut data.events).push(event(5, 75, 90, None));
+    check(&data, vec![&prior, &today])?;
+    let mut metadata = today.clone();
+    metadata.upload.coverage.to_ms += 500;
+    metadata.updated_at += 1;
+    check(&data, vec![&prior, &metadata])?;
+    let late = key(
+        WIN_ID,
+        vec![event(1, -protocol::DAY_MS + 5, 80, None)],
+        -protocol::DAY_MS,
+    )?;
+    check(&data, vec![&late, &today])?;
+    check(&data, vec![&today])?;
+    check(&data, vec![&prior, &today])?;
+    let conflict = key(WIN_ID, vec![event(3, 45, 100, None)], 0)?;
+    assert!(!check(&data, vec![&prior, &conflict])?.combined_available);
+    assert!(check(&data, vec![&prior, &today])?.combined_available);
+    Arc::make_mut(&mut data.events)[0] = event(3, -protocol::DAY_MS + 77, 180, Some("corrected"));
+    check(&data, vec![&prior, &today])?;
+    check(&data, vec![])?;
+    check(&data, vec![&today])?;
+    Ok(())
+}
+
+#[test]
+fn invalid_rewrite_excludes_old_and_uncommitted_days_and_unknown_times_block_every_day()
+-> anyhow::Result<()> {
+    use crate::service::{RefreshReason, UsageService};
+    use std::fs;
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("sessions");
+    fs::create_dir(&dir)?;
+    let file = dir.join("changed.jsonl");
+    let yesterday = DAY_START - protocol::DAY_MS;
+    let earlier = yesterday - protocol::DAY_MS;
+    let mut core = UsageService::open(
+        &root.path().join("local.db"),
+        root.path().into(),
+        Some(root.path().into()),
+    )?;
+    fs::write(&file, indexed_record(earlier, 30))?;
+    core.refresh(RefreshReason::SessionsChanged, NOW, |_| {})?;
+    let mut out = outbox::Outbox::default();
+    let device = device(MAC_ID);
+    fs::write(
+        &file,
+        indexed_record(yesterday, -1) + &indexed_record(DAY_START, 90),
+    )?;
+    core.refresh_files(std::slice::from_ref(&file), NOW + 1.)?;
+    let data = core.local_usage(NOW + 1.)?;
+    assert_eq!(data.events[0].usage.total(), 30);
+    out.prepare(&data, &device)?;
+    assert!(!out.days.is_empty());
+    for ms in [earlier, yesterday, DAY_START] {
+        assert!(
+            !out.days.contains_key(&utc_day(ms).unwrap()),
+            "unverified date {ms}"
+        );
+    }
+    fs::write(&file, "{\"type\":\"token_count\"\n")?;
+    core.refresh(RefreshReason::SessionsChanged, NOW + 2., |_| {})?;
+    out.prepare(&core.local_usage(NOW + 2.)?, &device)?;
+    assert!(out.days.is_empty());
+    fs::write(&file, indexed_record(DAY_START, 90))?;
+    core.refresh(RefreshReason::SessionsChanged, NOW + 3., |_| {})?;
+    let restored = core.local_usage(NOW + 3.)?;
+    out.prepare(&restored, &device)?;
+    assert!(out.days.contains_key(&utc_day(DAY_START).unwrap()));
+    assert_eq!(restored.events[0].usage.total(), 90);
+    Ok(())
+}
+
+#[test]
+fn corrected_logs_match_cold_rebuild_restart_and_the_uploaded_body() -> anyhow::Result<()> {
+    use crate::service::{RefreshReason, UsageService};
+    use std::fs;
+    let pad =
+        json!({"type":"response_item","payload":{"body":"x".repeat(5500)}}).to_string() + "\n";
+    let count = |second: i64, n| indexed_record(DAY_START + second * 1000, n);
+    let single = |second, n| count(second, n).replace("total_token_usage", "last_token_usage");
+    for (before, after, total) in [
+        (
+            count(1, 100) + &count(2, 150),
+            count(1, 120) + &count(2, 150),
+            150,
+        ),
+        (
+            pad.clone() + &single(1, 100) + &pad,
+            pad.clone() + &single(1, 220) + &pad + &single(2, 30),
+            250,
+        ),
+    ] {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("sessions");
+        fs::create_dir(&dir)?;
+        let file = dir.join("rewrite.jsonl");
+        let open = |name: &str| {
+            UsageService::open(
+                &root.path().join(name),
+                root.path().into(),
+                Some(root.path().into()),
+            )
+        };
+        let scan = |core: &mut UsageService| -> anyhow::Result<_> {
+            core.refresh(RefreshReason::SessionsChanged, NOW, |_| {})?;
+            core.local_usage(NOW)
+        };
+        fs::write(&file, before)?;
+        let mut core = open("warm")?;
+        scan(&mut core)?;
+        fs::write(&file, after)?;
+        let corrected = scan(&mut core)?;
+        drop(core);
+        let cold = scan(&mut open("cold")?)?;
+        let restarted = scan(&mut open("warm")?)?;
+        assert_eq!(corrected.events, cold.events);
+        assert_eq!(restarted.events, cold.events);
+        assert_eq!(
+            cold.events.iter().map(|e| e.usage.total()).sum::<i64>(),
+            total
+        );
+        assert!(!corrected.scan_failed() && !restarted.scan_failed());
+        let server = Fixture::start()?;
+        let mut engine = server.open(root.path(), device(MAC_ID))?;
+        engine.sync(&corrected, NOW);
+        assert_eq!(engine.state().error, None);
+        let sent = server.state.lock().unwrap();
+        let body = &sent.days[&(MAC_ID.into(), utc_day(DAY_START).unwrap())].upload;
+        let mut expected: Vec<_> = cold.events.iter().map(SyncEvent::from).collect();
+        expected.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(json!(body.events), json!(expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn session_hint_is_local_only_and_must_agree_with_remote_official_observations()
+-> anyhow::Result<()> {
+    let midnight = DAY_START as f64 / 1000.;
+    let quota = |offset, percent| QuotaSnapshot {
+        limit_id: "codex".into(),
+        window_duration_minutes: 10080,
+        starts_at: midnight - 86400.,
+        resets_at: midnight + 6. * 86400.,
+        fetched_at: midnight + offset,
+        used_percent: percent,
+    };
+    let mut data = local(vec![], Some(quota(3540., 25.)));
+    data.quota_history = Arc::new(vec![quota(-10800., 10.), quota(3540., 25.)]);
+    data.session_hints = Arc::new(vec![quota(-60., 20.)]);
+    let mac = device(MAC_ID);
+    let view = |docs: Vec<&DayDocument>| {
+        presentation::build(&data, &mac, docs, [], SyncState::default(), &Utc)
+    };
+    assert_eq!(view(vec![]).snapshot.today.quota_consumed_percent, Some(5.));
+    let lower = doc(WIN_ID, vec![], vec![quota(1200., 15.)]);
+    assert_eq!(
+        view(vec![&lower]).snapshot.today.quota_consumed_percent,
+        None
+    );
+    let mut out = outbox::Outbox::default();
+    data.coverage.as_mut().unwrap().from_ms -= protocol::DAY_MS;
+    out.prepare(&data, &mac)?;
+    assert_eq!(
+        out.days
+            .iter()
+            .map(|(date, batch)| out
+                .document(&mac, *date, batch, false)
+                .quota_snapshots
+                .len())
+            .sum::<usize>(),
+        2
     );
     Ok(())
 }

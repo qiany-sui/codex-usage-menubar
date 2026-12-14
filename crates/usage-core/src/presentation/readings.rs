@@ -90,6 +90,8 @@ impl UsagePresentation {
         timezone: &impl TimeZone,
     ) {
         let now = local.map_or(self.snapshot.last_updated_at, |data| data.now);
+        self.sync.upload_blocked =
+            self.sync.configured && local.is_some_and(LocalUsageData::scan_failed);
         // 界面发布通常晚于整目录扫描。只对本机按最近成功扫描时刻判断，绝不延长上传范围。
         let scanned = local
             .and_then(|data| {
@@ -107,6 +109,18 @@ impl UsagePresentation {
                 .then_some(time)
             })
             .unwrap_or(now);
+        if self.devices.is_empty() {
+            let ranges = local.map_or(&[][..], LocalUsageData::verified_coverage);
+            annotate(&mut self.snapshot, scanned, timezone, |_, range, tokens| {
+                let coverage = classify(ranges, range, tokens);
+                TokenReading {
+                    coverage,
+                    visible: tokens > 0 || coverage == Recording::Complete,
+                    duplicate_tokens: 0,
+                }
+            });
+            return;
+        }
         let mut sums = HashMap::<Period, Contributions>::new();
         for device in &mut self.devices {
             annotate(
@@ -163,7 +177,7 @@ impl UsagePresentation {
             is_local: true,
             updated_at: None,
             snapshot: view.snapshot.clone(),
-            coverage: local.and_then(|data| data.coverage).into_iter().collect(),
+            coverage: local.map_or_else(Vec::new, |data| data.verified_coverage().to_vec()),
         });
         view.refresh_readings(local, &chrono::Local);
         view

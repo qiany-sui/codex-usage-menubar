@@ -142,12 +142,13 @@ impl Cache {
     pub fn update_upload_queue<'a>(
         &mut self,
         device_id: &str,
-        verified_range: Option<(NaiveDate, NaiveDate)>,
+        verified_days: impl Iterator<Item = NaiveDate>,
         keys: impl IntoIterator<Item = &'a DayKey>,
     ) -> Result<()> {
         let wanted: BTreeSet<_> = keys.into_iter().map(|key| key.1).collect();
         let tx = self.db.transaction()?;
-        if let Some((from, to)) = verified_range {
+        let verified: BTreeSet<_> = verified_days.collect();
+        if let (Some(from), Some(to)) = (verified.first(), verified.last()) {
             let mut statement = tx.prepare_cached("SELECT day FROM pending WHERE device = ? AND day BETWEEN ? AND ? AND is_upload = 1")?;
             let recorded = statement
                 .query_map(
@@ -157,7 +158,7 @@ impl Cache {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for text in recorded {
                 let day = text.parse::<NaiveDate>()?;
-                if !wanted.contains(&day) {
+                if verified.contains(&day) && !wanted.contains(&day) {
                     set_pending(&tx, device_id, day, true, false)?;
                 }
             }
@@ -296,13 +297,33 @@ impl Cache {
         Ok(())
     }
 
-    pub fn mark_success(&mut self, time: f64) -> Result<()> {
-        self.db.execute(
-            "INSERT INTO last_sync (id, time) VALUES (1, ?)
-             ON CONFLICT(id) DO UPDATE SET time = excluded.time",
-            [time],
-        )?;
-        self.last_success = Some(time);
+    pub fn finish_transfer(&mut self, successful_at: Option<f64>) -> Result<()> {
+        let tx = self.db.transaction()?;
+        if let Some(from) = self.loaded_from {
+            // 只有服务端完成本轮核验后才回收窗口外缓存。待上传数据和断网时的旧缓存保留。
+            tx.execute(
+                "DELETE FROM pending WHERE day < ? AND is_upload=0",
+                [from.to_string()],
+            )?;
+            tx.execute(
+                "DELETE FROM days WHERE (day < ? OR entry IS NULL) AND NOT EXISTS (
+                    SELECT 1 FROM pending p WHERE p.device=days.device AND p.day=days.day AND p.is_upload=1
+                )", [from.to_string()])?;
+        }
+        if let Some(time) = successful_at {
+            tx.execute(
+                "INSERT INTO last_sync (id, time) VALUES (1, ?)
+                 ON CONFLICT(id) DO UPDATE SET time = excluded.time",
+                [time],
+            )?;
+        }
+        tx.commit()?;
+        // 清单退出的正文已不再可信。同一版本重新出现也要重新下载，避免只在内存里命中旧值。
+        for row in self.days.values_mut().filter(|row| row.entry.is_none()) {
+            row.document = None;
+            row.sent = None;
+        }
+        self.last_success = successful_at.or(self.last_success);
         Ok(())
     }
 

@@ -39,6 +39,22 @@ fn cycle_boundaries(
     let max_cycles = crate::model::CYCLE_COUNT;
     if crate::model::is_weekly(quota.window_duration_minutes) {
         let duration = quota.window_duration_minutes as f64 * 60.0;
+        // 先补观测之间的空档。倒序最多保留九期，长时间离线也不会无限生成周期。
+        let mut newest: Vec<QuotaCycle> = Vec::with_capacity(max_cycles);
+        for cycle in cycles.into_iter().rev() {
+            while newest.len() < max_cycles
+                && let Some(end) = newest.last().map(|c| c.starts_at)
+                && end > cycle.ends_at
+            {
+                newest.push(empty_cycle((end - duration).max(cycle.ends_at), end, true));
+            }
+            if newest.len() == max_cycles {
+                break;
+            }
+            newest.push(cycle);
+        }
+        newest.reverse();
+        cycles = newest;
         while cycles.len() < max_cycles {
             let end = cycles[0].starts_at;
             let start = end - duration;
@@ -56,9 +72,11 @@ fn cycle_boundaries(
 pub(crate) fn recalculate_cycle_usage(cycles: &mut [QuotaCycle], events: &[StoredUsageEvent]) {
     debug_assert!(events.is_sorted_by(|a, b| a.occurred_at <= b.occurred_at));
     for cycle in cycles {
-        cycle.usage = cycle_events(cycle, events).fold(Default::default(), |usage, event| {
-            usage.saturating_add(event.usage)
-        });
+        cycle.usage = cycle_events(cycle, events)
+            .iter()
+            .fold(Default::default(), |usage, event| {
+                usage.saturating_add(event.usage)
+            });
         cycle.displayed_tokens = cycle.usage.total();
     }
 }

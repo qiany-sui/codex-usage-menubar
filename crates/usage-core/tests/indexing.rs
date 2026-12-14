@@ -137,3 +137,160 @@ fn changed_files_do_not_claim_a_full_scan_and_unknown_files_force_one() -> anyho
     );
     Ok(())
 }
+
+fn single(minute: u32, count: i64) -> String {
+    record(minute, count).replace("total_token_usage", "last_token_usage")
+}
+
+#[test]
+fn rewrite_recalculates_dependent_deltas_and_model_even_when_signatures_match() -> anyhow::Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("sessions");
+    fs::create_dir(&dir)?;
+    let file = dir.join("one.jsonl");
+    let context = |name: &str| {
+        format!("{{\"type\":\"turn_context\",\"payload\":{{\"model\":\"{name}\"}}}}\n")
+    };
+    let mut service = open(root.path())?;
+    fs::write(&file, context("alpha") + &record(1, 100) + &record(2, 150))?;
+    assert_eq!(refresh(&mut service)?, 150);
+    let corrected = context("bravo") + &record(1, 120) + &record(2, 150);
+    fs::write(&file, &corrected)?;
+    assert_eq!(refresh(&mut service)?, 150);
+    let data = service.local_usage(NOW)?;
+    assert!(data.failed_sources.is_empty());
+    assert_eq!(data.events[1].usage.input_tokens, 30);
+    assert!(
+        data.events
+            .iter()
+            .all(|e| e.model.as_deref() == Some("bravo"))
+    );
+    drop(service);
+    fs::write(&file, corrected + &record(3, 180))?;
+    let mut reopened = open(root.path())?;
+    assert_eq!(refresh(&mut reopened)?, 180);
+    assert!(reopened.local_usage(NOW)?.failed_sources.is_empty());
+    Ok(())
+}
+
+#[test]
+fn changed_middle_and_append_are_not_treated_as_a_pure_append() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("sessions");
+    fs::create_dir(&dir)?;
+    let file = dir.join("log.jsonl");
+    let pad = serde_json::json!({"type":"response_item","payload":{"body":"x".repeat(5500)}})
+        .to_string()
+        + "\n";
+    let mut service = open(root.path())?;
+    fs::write(&file, pad.clone() + &single(1, 100) + &pad)?;
+    assert_eq!(refresh(&mut service)?, 100);
+    fs::write(&file, pad.clone() + &single(1, 220) + &pad + &single(2, 30))?;
+    service.refresh_files(std::slice::from_ref(&file), NOW + 1.)?;
+    assert_eq!(refresh(&mut service)?, 250);
+    drop(service);
+    assert_eq!(refresh(&mut open(root.path())?)?, 250);
+    Ok(())
+}
+
+#[test]
+fn single_counts_between_cumulative_observations_survive_restart() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("sessions");
+    fs::create_dir(&dir)?;
+    let file = dir.join("log.jsonl");
+    let partial = record(1, 100) + &single(2, 30);
+    fs::write(&file, &partial)?;
+    assert_eq!(refresh(&mut open(root.path())?)?, 130);
+    fs::write(&file, partial + &record(3, 150))?;
+    assert_eq!(refresh(&mut open(root.path())?)?, 150);
+    Ok(())
+}
+
+#[test]
+fn linked_sessions_are_not_a_valid_selection_or_proof_of_empty_usage() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("other");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("log.jsonl"), record(1, 345))?;
+    let sessions = root.path().join("sessions");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&dir, &sessions)?;
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&sessions)
+            .arg(&dir)
+            .status()?
+            .success()
+    );
+    assert_eq!(
+        usage_core::service::session_roots(root.path()),
+        Err("sessions")
+    );
+    assert!(!UsageService::valid_selected_home(root.path()));
+    fs::create_dir(root.path().join("archived_sessions"))?;
+    assert!(!UsageService::valid_selected_home(root.path()));
+    assert_eq!(
+        usage_core::service::session_roots(root.path()),
+        Err("sessions")
+    );
+    fs::rename(&sessions, root.path().join("linked"))?;
+    fs::rename(&dir, &sessions)?;
+    assert!(UsageService::valid_selected_home(root.path()));
+    assert_eq!(refresh(&mut open(root.path())?)?, 345);
+    Ok(())
+}
+
+#[test]
+fn failed_local_scan_never_presents_a_copyable_zero() -> anyhow::Result<()> {
+    use usage_core::sync::UsagePresentation;
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("sessions");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("bad.jsonl"), record(1, -1))?;
+    let mut service = open(root.path())?;
+    refresh(&mut service)?;
+    let preview = UsagePresentation::local(service.current(NOW)?);
+    assert!(!preview.snapshot.today.reading.visible);
+    Ok(())
+}
+
+#[test]
+fn mixed_counts_handle_first_single_and_do_not_invent_resets() -> anyhow::Result<()> {
+    for (first, next, tokens, failed) in [
+        (single(1, 30), record(2, 100), 100, false),
+        (record(1, 100) + &single(2, 30), record(3, 120), 130, true),
+        (record(1, 100), record(2, 20), 120, false),
+        (
+            record(1, 100) + &single(2, 30),
+            record(3, 130) + &record(4, 20),
+            150,
+            false,
+        ),
+    ] {
+        for restart in [true, false] {
+            let root = tempfile::tempdir()?;
+            let dir = root.path().join("sessions");
+            fs::create_dir(&dir)?;
+            let file = dir.join("mixed.jsonl");
+            if restart {
+                fs::write(&file, &first)?;
+                refresh(&mut open(root.path())?)?;
+            }
+            fs::write(&file, first.clone() + &next)?;
+            let mut service = open(root.path())?;
+            assert_eq!(refresh(&mut service)?, tokens);
+            assert_eq!(
+                service
+                    .local_usage(NOW)?
+                    .failed_sources
+                    .contains(&usage_core::model::FailureSource::SessionIndexing),
+                failed
+            );
+        }
+    }
+    Ok(())
+}

@@ -68,16 +68,11 @@ impl DeviceSync {
             .map_err(|error| *error)
     }
 
-    pub(super) fn save(
-        &mut self,
-        input: SyncSettingsInput,
-    ) -> Result<SyncSettingsView, &'static str> {
-        self.settings()?;
-        let settings = self.settings.as_mut().map_err(|error| *error)?;
-        settings.save(&self.path, &mut NativeCredentials, input)?;
+    pub(super) fn apply_saved(&mut self, settings: SyncSettings) -> SyncSettingsView {
         let view = settings.view();
+        self.settings = Ok(settings);
         self.invalidate();
-        Ok(view)
+        view
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -150,15 +145,17 @@ impl DeviceSync {
         snapshot: UsageSnapshot,
         local: Option<&LocalUsageData>,
     ) -> UsagePresentation {
-        let mut view = UsagePresentation::local(snapshot);
-        match self.settings.as_ref() {
-            Ok(settings) if settings.enabled => {
-                view = UsagePresentation::awaiting(view.snapshot, settings.device.clone(), local);
-                view.sync.error = self.open_error.map(str::to_string);
-                view.sync.syncing = self.syncing;
-            }
-            Err(error) => view.sync.error = Some((*error).to_string()),
-            _ => (),
+        if let Ok(settings) = &self.settings
+            && settings.enabled
+        {
+            let mut view = UsagePresentation::awaiting(snapshot, settings.device.clone(), local);
+            view.sync.error = self.open_error.map(str::to_string);
+            view.sync.syncing = self.syncing;
+            return view;
+        }
+        let mut view = UsagePresentation::local_scan(snapshot, local);
+        if let Err(error) = self.settings {
+            view.sync.error = Some(error.to_owned());
         }
         view
     }
@@ -313,6 +310,19 @@ impl SyncSettings {
         temporary.persist(path).map_err(|_| SAVE_SETTINGS_ERROR)?;
         Ok(())
     }
+}
+
+pub(super) fn save_in_background(
+    root: PathBuf,
+    input: SyncSettingsInput,
+    mut credentials: impl CredentialStore + Send + 'static,
+) -> tauri::async_runtime::JoinHandle<Result<SyncSettings, &'static str>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = root.join(SETTINGS_FILE);
+        let mut settings = SyncSettings::load(&path)?;
+        settings.save(&path, &mut credentials, input)?;
+        Ok(settings)
+    })
 }
 
 pub(super) fn test_connection(

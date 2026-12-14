@@ -1,11 +1,11 @@
 use crate::model::{FileCursor, StoredUsageEvent, Timestamp, local_day, unix_seconds};
 use crate::store::{SessionCheckpoint, Store};
 use anyhow::{Context, Result};
-use chrono::TimeZone;
+use chrono::{NaiveDate, TimeZone, Utc};
 mod record;
 use record::{Delta, Entry, parse};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -17,7 +17,8 @@ pub const SESSION_DIRECTORIES: [&str; 2] = ["sessions", "archived_sessions"];
 
 #[derive(Default)]
 pub struct SessionIndexer {
-    indexed: HashMap<PathBuf, (FileSnapshot, ScanState)>,
+    indexed: HashMap<PathBuf, (FileSnapshot, ScanOutcome)>,
+    pub(crate) replay: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -29,22 +30,85 @@ pub(crate) enum ScanState {
     Unavailable,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct ScanOutcome {
     pub inserted: usize,
     pub state: ScanState,
+    pub blocked_days: BTreeSet<NaiveDate>,
 }
 
 impl ScanOutcome {
+    pub(crate) fn verified_ranges(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Vec<crate::model::Coverage> {
+        use crate::model::{Coverage, ceil_millis, floor_millis};
+        let (Some(mut start), Some(end)) = (ceil_millis(from), floor_millis(to)) else {
+            return Vec::new();
+        };
+        let mut ranges = Vec::new();
+        for day in &self.blocked_days {
+            let midnight = day
+                .and_time(chrono::NaiveTime::MIN)
+                .and_utc()
+                .timestamp_millis();
+            if midnight >= end {
+                break;
+            }
+            if midnight > start {
+                ranges.push(Coverage {
+                    from_ms: start,
+                    to_ms: midnight,
+                });
+            }
+            start = start.max(midnight + 86_400_000);
+        }
+        if start < end {
+            ranges.push(Coverage {
+                from_ms: start,
+                to_ms: end,
+            });
+        }
+        ranges
+    }
+
     fn retry() -> Self {
         Self {
             state: ScanState::Retry,
-            inserted: 0,
+            ..Self::default()
+        }
+    }
+
+    fn block(&mut self, time: Option<Timestamp>) {
+        if let Some(date) = time.and_then(|at| local_day(at, &Utc)) {
+            self.blocked_days.insert(date);
+            self.state = self.state.max(ScanState::Partial);
+        } else {
+            self.state = ScanState::Unavailable;
         }
     }
 }
 
+// 选择、监听和遍历共用同一规则。返回不可扫描的入口，不能由另一个空目录掩盖。
+pub fn session_roots(home: &Path) -> Result<Vec<PathBuf>, &'static str> {
+    let mut roots = Vec::new();
+    for name in SESSION_DIRECTORIES {
+        let path = home.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() && !is_link(&metadata) => roots.push(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Err(name),
+        }
+    }
+    Ok(roots)
+}
+
 impl SessionIndexer {
+    pub(crate) fn clear(&mut self) {
+        self.indexed.clear();
+    }
+
     pub(crate) fn index(
         &mut self,
         home: &Path,
@@ -54,15 +118,9 @@ impl SessionIndexer {
         quitting: &AtomicBool,
     ) -> Result<ScanOutcome> {
         let mut files = Vec::new();
-        let mut root_found = false;
-        for directory in SESSION_DIRECTORIES {
-            let root = home.join(directory);
-            match fs::symlink_metadata(&root) {
-                Ok(metadata) if metadata.is_dir() && !is_link(&metadata) => root_found = true,
-                Ok(_) => continue,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            }
+        let roots = session_roots(home).map_err(anyhow::Error::msg)?;
+        let root_found = !roots.is_empty();
+        for root in roots {
             for entry in WalkDir::new(&root)
                 .follow_links(false)
                 .into_iter()
@@ -102,6 +160,7 @@ impl SessionIndexer {
             let file = self.index_file(&path, timezone, store, quitting)?;
             scan.inserted += file.inserted;
             scan.state = scan.state.max(file.state);
+            scan.blocked_days.extend(file.blocked_days);
         }
         Ok(scan)
     }
@@ -159,12 +218,12 @@ impl SessionIndexer {
         quitting: &AtomicBool,
     ) -> Result<ScanOutcome> {
         let (mut file, opened) = source;
-        if let Some((snapshot, state)) = self.indexed.get(path)
+        if let Some((snapshot, previous)) = self.indexed.get(path)
             && snapshot == &opened
         {
             return Ok(ScanOutcome {
-                state: *state,
-                ..ScanOutcome::default()
+                inserted: 0,
+                ..previous.clone()
             });
         }
 
@@ -183,44 +242,57 @@ impl SessionIndexer {
             model: None,
         };
         // 原 v3 游标沿用已提交位置，只为这个位置补上检查点。
-        let mut invalid = false;
-        let mut rewritten = previous.is_some() && same_file.is_none();
+        let mut scan = ScanOutcome::default();
+        let mut rewritten = previous.is_some();
+        let mut prefix = Sha256::new();
+        let mut inferred = false;
         let stamp = [
             opened.changed.0.to_be_bytes(),
             opened.changed.1.to_be_bytes(),
         ]
         .concat();
-        if let Some(old) = same_file.filter(|old| old.committed_offset <= opened.size) {
-            if let Some(check) = &checkpoint.filter(|check| old.committed_offset == check.offset) {
-                // 等长改写可能仅改变文件中部。即使首尾相同，元数据变化仍须从头重读。
-                if (old.committed_offset == opened.size && check.stamp != stamp)
-                    || fingerprint(&mut file, old.committed_offset)? != check.digest
+        if let Some(old) =
+            same_file.filter(|old| !self.replay && old.committed_offset <= opened.size)
+        {
+            let resume = match checkpoint.as_ref() {
+                None => true,
+                Some(check)
+                    if check.offset == old.committed_offset
+                        && check.digest.len() == 33
+                        && matches!(check.digest[0], MEASURED | INFERRED) =>
                 {
-                    rewritten = true;
-                } else {
-                    invalid = check.invalid;
-                    if old.committed_offset == opened.size {
+                    if !check.invalid && check.stamp == stamp && check.offset == opened.size {
                         if FileSnapshot::new(&file)? != opened {
                             return Ok(ScanOutcome::retry());
                         }
-                        let state = if invalid {
-                            ScanState::Partial
-                        } else {
-                            ScanState::Complete
-                        };
-                        self.indexed.insert(path.to_owned(), (opened, state));
-                        return Ok(ScanOutcome {
-                            state,
-                            ..ScanOutcome::default()
-                        });
+                        self.indexed.insert(path.to_owned(), (opened, scan.clone()));
+                        return Ok(scan);
+                    }
+                    hash_range(&mut file, &mut prefix, 0, old.committed_offset, quitting)?;
+                    let unchanged = prefix.clone().finalize()[..] == check.digest[1..];
+                    if unchanged && check.invalid {
+                        // 重新定位坏行。已提交的前缀未被替换，其它日期的有效记录仍可使用。
+                        rewritten = false;
+                    }
+                    if unchanged && !check.invalid {
+                        inferred = check.digest[0] == INFERRED;
+                        true
+                    } else {
+                        false
                     }
                 }
-            }
-            if !rewritten {
+                // 旧检查点只校验首尾，首次重读以恢复完整摘要和可追溯的增量。
+                _ => false,
+            };
+            if resume {
+                if checkpoint.is_none() {
+                    hash_range(&mut file, &mut prefix, 0, old.committed_offset, quitting)?;
+                }
+                rewritten = false;
                 cursor = old.clone();
+            } else {
+                prefix = Sha256::new();
             }
-        } else if same_file.is_some() {
-            rewritten = true;
         }
         file.seek(SeekFrom::Start(cursor.committed_offset as u64))?;
         let expected = (opened.size - cursor.committed_offset) as u64;
@@ -230,6 +302,7 @@ impl SessionIndexer {
         let mut estimated = HashSet::new();
         let mut quotas = Vec::new();
         let mut tail = false;
+        let mut missing_baseline = false;
         loop {
             anyhow::ensure!(!quitting.load(Ordering::Acquire), "session scan cancelled");
             line.clear();
@@ -240,16 +313,24 @@ impl SessionIndexer {
                 break;
             }
             if line.last() != Some(&b'\n') {
-                if count as u64 == MAX_LINE
-                    && let Some(rest) = skip_to_boundary(&mut reader, quitting)?
-                {
+                if count as u64 == MAX_LINE {
+                    let mut next = prefix.clone();
+                    next.update(&line);
+                    let Some(rest) = skip_to_boundary(&mut reader, quitting, &mut next)? else {
+                        tail = true;
+                        break;
+                    };
+                    prefix = next;
                     cursor.committed_offset += (count + rest) as i64;
-                    invalid |= line.windows(13).take(4096).any(|w| w == b"\"token_count\"");
+                    if line.windows(13).take(4096).any(|w| w == b"\"token_count\"") {
+                        scan.block(None);
+                    }
                     continue;
                 }
                 tail = true;
                 break;
             }
+            prefix.update(&line);
             cursor.committed_offset += count as i64;
             match parse(&line) {
                 Some(Entry::Model(model)) => cursor.model = model,
@@ -258,9 +339,16 @@ impl SessionIndexer {
                         quotas.push(quota);
                     }
                     let isolated_total = record.last.is_none() && cursor.previous_total.is_none();
-                    match record.ingest(&mut cursor.previous_total) {
+                    // 坏行两侧的累计差可能跨日，不把未知的增量全算到下次上报当天。
+                    let uncertain =
+                        missing_baseline && record.total.is_some() && record.last.is_none();
+                    if record.total.is_some() {
+                        missing_baseline = false;
+                    }
+                    match record.ingest(&mut cursor.previous_total, &mut inferred) {
+                        Delta::Usage(_) if uncertain => scan.block(Some(record.occurred_at)),
                         Delta::Skip => (),
-                        Delta::Invalid => invalid = true,
+                        Delta::Invalid => scan.block(Some(record.occurred_at)),
                         Delta::Usage(usage) => {
                             let day = local_day(record.occurred_at, timezone)
                                 .context("invalid local date")?;
@@ -278,18 +366,35 @@ impl SessionIndexer {
                         }
                     }
                 }
-                Some(Entry::InvalidToken) => invalid = true,
+                Some(Entry::InvalidToken(time)) => {
+                    missing_baseline = true;
+                    scan.block(time);
+                }
                 None => {}
             }
         }
 
-        let digest = fingerprint(&mut file, cursor.committed_offset)?;
         if FileSnapshot::new(&file)? != opened
             || open_session(path)?.is_none_or(|(_, current)| current != opened)
-            || (rewritten && (tail || invalid || cursor.committed_offset == 0))
+            || (rewritten && (tail || cursor.committed_offset == 0))
         {
             return Ok(ScanOutcome::retry());
         }
+        let invalid = scan.state != ScanState::Complete;
+        if rewritten && invalid {
+            // 损坏的替换文件不能撤销原记录。原文件涉及的日期也不能继续声明完整。
+            for time in store
+                .origin_times(&cursor.path_hash)?
+                .into_iter()
+                .chain(events.iter().map(|e| e.occurred_at))
+                .chain(quotas.iter().map(|q| q.fetched_at))
+            {
+                scan.block(Some(time));
+            }
+            self.indexed.insert(path.to_owned(), (opened, scan.clone()));
+            return Ok(scan);
+        }
+        let digest = checkpoint_digest(prefix, inferred);
         let checkpoint = SessionCheckpoint {
             offset: cursor.committed_offset,
             digest,
@@ -304,15 +409,17 @@ impl SessionIndexer {
             &checkpoint,
             rewritten,
         )?;
-        let state = if tail {
-            ScanState::Retry
-        } else if invalid || conflict {
-            ScanState::Partial
-        } else {
-            ScanState::Complete
-        };
-        self.indexed.insert(path.to_owned(), (opened, state));
-        Ok(ScanOutcome { inserted, state })
+        scan.inserted = inserted;
+        if conflict {
+            for event in events {
+                scan.block(Some(event.occurred_at));
+            }
+        }
+        if tail {
+            scan.state = scan.state.max(ScanState::Retry);
+        }
+        self.indexed.insert(path.to_owned(), (opened, scan.clone()));
+        Ok(scan)
     }
 }
 
@@ -359,7 +466,11 @@ fn open_session(path: &Path) -> Result<Option<(File, FileSnapshot)>> {
 }
 
 // 超长行只查找换行边界，不分配与正文大小成比例的内存，也不提交未完成的行。
-fn skip_to_boundary(reader: &mut impl BufRead, quitting: &AtomicBool) -> Result<Option<usize>> {
+fn skip_to_boundary(
+    reader: &mut impl BufRead,
+    quitting: &AtomicBool,
+    digest: &mut Sha256,
+) -> Result<Option<usize>> {
     let mut bytes = 0;
     loop {
         anyhow::ensure!(!quitting.load(Ordering::Acquire), "session scan cancelled");
@@ -368,29 +479,45 @@ fn skip_to_boundary(reader: &mut impl BufRead, quitting: &AtomicBool) -> Result<
             return Ok(None);
         }
         if let Some(last) = buffer.iter().position(|&b| b == b'\n') {
+            digest.update(&buffer[..=last]);
             reader.consume(last + 1);
             return Ok(Some(bytes + last + 1));
         }
+        digest.update(buffer);
         let n = buffer.len();
         reader.consume(n);
         bytes += n;
     }
 }
 
-// 校验已提交前缀首尾，追加时最多读取 8 KiB，摘要不保留日志正文。
-fn fingerprint(file: &mut File, offset: i64) -> Result<Vec<u8>> {
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 4096];
-    for start in [0, (offset - 4096).max(4096)] {
-        if start >= offset {
-            break;
-        }
-        file.seek(SeekFrom::Start(start as u64))?;
-        let part = &mut buffer[..(offset - start).min(4096) as usize];
-        file.read_exact(part)?;
-        digest.update(part);
+// 文件增长也可能伴随旧内容改写。分块校验已提交的全部字节，追加只解析新增的 JSON。
+fn hash_range(
+    file: &mut File,
+    digest: &mut Sha256,
+    from: i64,
+    to: i64,
+    quitting: &AtomicBool,
+) -> Result<()> {
+    file.seek(SeekFrom::Start(from as u64))?;
+    let mut buffer = [0u8; 65536];
+    let mut left = to - from;
+    while left > 0 {
+        anyhow::ensure!(!quitting.load(Ordering::Acquire), "session scan cancelled");
+        let size = left.min(buffer.len() as i64) as usize;
+        file.read_exact(&mut buffer[..size])?;
+        digest.update(&buffer[..size]);
+        left -= size as i64;
     }
-    Ok(digest.finalize().to_vec())
+    Ok(())
+}
+
+// 新摘要前缀记录差分基线的来源。Swift v3 游标和既有检查点表结构保持不变。
+const MEASURED: u8 = 1;
+const INFERRED: u8 = 2;
+fn checkpoint_digest(prefix: Sha256, inferred: bool) -> Vec<u8> {
+    let mut digest = vec![if inferred { INFERRED } else { MEASURED }];
+    digest.extend(prefix.finalize());
+    digest
 }
 
 fn is_link(metadata: &Metadata) -> bool {

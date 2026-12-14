@@ -137,7 +137,52 @@ fn growing_or_removed_source_is_retried_without_committing_a_cursor() -> Result<
 fn large_line_skip_requires_a_complete_boundary() -> Result<()> {
     let cancel = AtomicBool::new(false);
     let mut reader = BufReader::with_capacity(3, &b"abcdefg\ntail"[..]);
-    assert_eq!(skip_to_boundary(&mut reader, &cancel)?, Some(8));
-    assert_eq!(skip_to_boundary(&mut reader, &cancel)?, None);
+    let mut digest = Sha256::new();
+    assert_eq!(
+        skip_to_boundary(&mut reader, &cancel, &mut digest)?,
+        Some(8)
+    );
+    assert_eq!(digest.clone().finalize(), Sha256::digest(b"abcdefg\n"));
+    assert_eq!(skip_to_boundary(&mut reader, &cancel, &mut digest)?, None);
+    Ok(())
+}
+
+#[test]
+#[ignore = "Release 下测量完整前缀校验对大日志追加的成本"]
+fn large_log_append_cost() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("large.jsonl");
+    let mut file = File::create(&path)?;
+    let mut store = Store::open(&root.path().join("usage.sqlite"))?;
+    let mut index = SessionIndexer::default();
+    let cancel = AtomicBool::new(false);
+    let body = "x".repeat(64 * 1024);
+    for _ in 0..512 {
+        writeln!(
+            file,
+            r#"{{"type":"response_item","payload":{{"body":"{body}"}}}}"#
+        )?;
+    }
+    let first = std::time::Instant::now();
+    index.index_file(&path, &Utc, &mut store, &cancel)?;
+    let first = first.elapsed();
+    let mut samples = Vec::new();
+    for i in 0..12 {
+        writeln!(
+            file,
+            r#"{{"timestamp":"2026-10-22T00:00:{i:02}Z","type":"event_msg","payload":{{"type":"token_count","info":{{"last_token_usage":{{"input_tokens":1,"cached_input_tokens":0,"output_tokens":0}}}}}}}}"#
+        )?;
+        let start = std::time::Instant::now();
+        let scan = index.index_file(&path, &Utc, &mut store, &cancel)?;
+        assert_eq!((scan.state, scan.inserted), (ScanState::Complete, 1));
+        if i >= 2 {
+            samples.push(start.elapsed());
+        }
+    }
+    samples.sort();
+    eprintln!(
+        "32 MiB, initial {first:?}, append median {:?}",
+        (samples[4] + samples[5]) / 2
+    );
     Ok(())
 }

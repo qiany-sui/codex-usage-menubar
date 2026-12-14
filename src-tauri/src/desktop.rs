@@ -1,5 +1,5 @@
 use crate::desktop_sync::{
-    DeviceSync, SyncConnectionInput, SyncSettingsInput, SyncSettingsView, SyncUpdate,
+    DeviceSync, SyncConnectionInput, SyncSettings, SyncSettingsInput, SyncSettingsView, SyncUpdate,
 };
 use anyhow::{Context, Result};
 use chrono::Local;
@@ -81,12 +81,13 @@ enum Request {
     Home(PathBuf),
     SyncUpdate(Box<SyncUpdate>),
     SyncSettings(oneshot::Sender<SettingsResult>),
-    SaveSyncSettings(SyncSettingsInput, oneshot::Sender<SettingsResult>),
+    ApplySyncSettings(SyncSettings, oneshot::Sender<SettingsResult>),
     Quit,
 }
 
 struct Desktop {
     requests: mpsc::Sender<Request>,
+    saving_settings: tokio::sync::Mutex<()>,
     view: RwLock<ViewState>,
     quitting: Arc<AtomicBool>,
     panel: PanelAutoHide,
@@ -192,13 +193,27 @@ async fn sync_settings(state: State<'_, Arc<Desktop>>) -> SettingsResult {
 
 #[tauri::command]
 async fn save_sync_settings(
+    app: AppHandle,
     state: State<'_, Arc<Desktop>>,
     input: SyncSettingsInput,
 ) -> SettingsResult {
+    // 串行化从读旧设置到启用新版本的全过程，但系统凭据弹窗不能占住用量线程。
+    let _guard = state.saving_settings.lock().await;
+    if state.quitting.load(Ordering::Acquire) {
+        return Err("设备同步服务已退出。");
+    }
+    let root = data_directory(&app).map_err(|_| "无法读取应用数据目录。")?;
+    let saved = crate::desktop_sync::save_in_background(
+        root,
+        input,
+        crate::desktop_sync::NativeCredentials,
+    )
+    .await
+    .map_err(|_| "同步设置保存未能完成，请重试。")??;
     let (reply, receive) = oneshot::channel();
     state
         .requests
-        .send(Request::SaveSyncSettings(input, reply))
+        .send(Request::ApplySyncSettings(saved, reply))
         .map_err(|_| "设备同步服务已退出。")?;
     receive.await.map_err(|_| "设备同步服务已退出。")?
 }
@@ -403,6 +418,7 @@ pub fn run() -> Result<()> {
             let (requests, input) = mpsc::channel();
             let desktop = Arc::new(Desktop {
                 requests,
+                saving_settings: Default::default(),
                 view: RwLock::new(ViewState {
                     refreshing: true,
                     ..ViewState::default()

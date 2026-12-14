@@ -424,3 +424,52 @@ fn slow_sync_preserves_new_local_events_and_rejects_invalidated_results() -> any
     ));
     Ok(())
 }
+
+#[test]
+fn a_blocked_credential_write_leaves_the_usage_thread_available() -> anyhow::Result<()> {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use usage_core::service::{RefreshReason, UsageService};
+    struct Slow(mpsc::Sender<std::thread::ThreadId>, mpsc::Receiver<()>);
+    impl CredentialStore for Slow {
+        fn read(&self, _: Uuid) -> Result<String, &'static str> {
+            unreachable!()
+        }
+        fn write(&mut self, _: Uuid, _: &str) -> Result<(), &'static str> {
+            self.0.send(std::thread::current().id()).unwrap();
+            self.1
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| "timeout")
+        }
+        fn remove(&mut self, _: Uuid) {
+            unreachable!()
+        }
+    }
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let path = root.join(super::SETTINGS_FILE);
+    let original = SyncSettings::load(&path).map_err(anyhow::Error::msg)?;
+    let (entered, waiting) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let task = super::save_in_background(
+        root.to_owned(),
+        input(SERVER, FIRST_TOKEN),
+        Slow(entered, resume),
+    );
+    let other = waiting.recv_timeout(Duration::from_secs(5))?;
+    assert_ne!(other, std::thread::current().id());
+    assert!(
+        !SyncSettings::load(&path)
+            .map_err(anyhow::Error::msg)?
+            .enabled
+    );
+    fs::create_dir(root.join("sessions"))?;
+    let mut core = UsageService::open(&root.join("stats.sqlite"), root.into(), Some(root.into()))?;
+    core.refresh(RefreshReason::SessionsChanged, 1_704_110_400., |_| {})?;
+    core.close()?;
+    release.send(())?;
+    let next = tauri::async_runtime::block_on(task)?.map_err(anyhow::Error::msg)?;
+    assert!(next.enabled);
+    assert_eq!(next.device.id, original.device.id);
+    Ok(())
+}

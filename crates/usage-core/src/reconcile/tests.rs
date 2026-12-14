@@ -251,3 +251,27 @@ fn cycle_preserves_tokens_when_the_ingestion_timezone_has_changed() {
     assert_eq!(cycle.displayed_tokens, 17);
     assert_eq!(cycle.daily_usage, None);
 }
+
+#[test]
+fn whole_unobserved_weeks_keep_tokens_between_confirmed_cycles() {
+    let first = quota(MIDNIGHT, 10., MIDNIGHT + 1.);
+    let later = quota(MIDNIGHT + 21. * DAY, 20., MIDNIGHT + 21. * DAY + 1.);
+    let history = [first.clone(), later.clone()];
+    let events = [event(MIDNIGHT + 10. * DAY, 250, None)];
+    let previous = update_cycles(&[], &first, &[], &[]);
+    let local = update_cycles(&previous, &later, &events, &history);
+    let mut shared = shared_cycles(&later, &history);
+    recalculate_cycle_usage(&mut shared, &events);
+    for cycles in [local, shared] {
+        assert_eq!(cycles.len(), 9);
+        assert_eq!(cycles.iter().map(|c| c.displayed_tokens).sum::<i64>(), 250);
+        assert!(cycles.windows(2).all(|w| w[0].ends_at == w[1].starts_at));
+        assert!(
+            cycles
+                .iter()
+                .find(|c| c.displayed_tokens == 250)
+                .unwrap()
+                .boundary_is_estimated
+        );
+    }
+}
