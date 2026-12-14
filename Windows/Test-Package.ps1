@@ -79,9 +79,8 @@ try {
     if ($registered -ne ('"' + $installedApp + '" --watch-codex')) {
         throw 'The registered login command does not point to the installed executable with --watch-codex.'
     }
-    if ((Get-FileHash -LiteralPath $release).Hash -ne (Get-FileHash -LiteralPath $installedApp).Hash) {
-        throw 'The installed executable differs from the release artifact.'
-    }
+    node (Join-Path $PSScriptRoot 'verify-installed.mjs') $release $installedApp
+    if ($LASTEXITCODE -ne 0) { throw 'The installed executable differs from the expected NSIS build.' }
 
     Write-Output 'Starting the installed app and checking the window and database.'
     $start = [Diagnostics.ProcessStartInfo]::new($installedApp)
