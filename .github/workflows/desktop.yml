@@ -16,6 +16,8 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -24,11 +26,16 @@ jobs:
       - run: rustup default stable
       - run: rustup target add x86_64-pc-windows-msvc
       - run: npm ci
-      - run: cargo test --locked --workspace
+      - run: npm run verify
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
       - shell: pwsh
         run: ./Windows/Package.ps1
       - shell: pwsh
-        run: ./Windows/Test-Package.ps1 -Executable './target/x86_64-pc-windows-msvc/release/Codex Usage.exe'
+        run: |
+          $release = './target/x86_64-pc-windows-msvc/release'
+          $installer = Get-ChildItem "$release/bundle/nsis/*-setup.exe" -File | Select-Object -First 1
+          ./Windows/Test-Package.ps1 -Executable "$release/Codex Usage.exe" -Installer $installer.FullName
       - uses: actions/upload-artifact@v4
         with:
           name: Codex-Usage-windows-x64
@@ -41,6 +48,8 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -48,7 +57,9 @@ jobs:
       - run: rustup update stable --no-self-update
       - run: rustup default stable
       - run: npm ci
-      - run: cargo test --locked --workspace --features codex-usage/macos-watcher
+      - run: npm run verify
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
       - run: npm run tauri -- build --ci --bundles app -- --locked
         env:
           APPLE_SIGNING_IDENTITY: "-"
