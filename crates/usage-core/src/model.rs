@@ -1,9 +1,23 @@
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub type Timestamp = f64;
+
+pub(crate) const CYCLE_HISTORY_COUNT: usize = 8;
+pub(crate) const CYCLE_COUNT: usize = CYCLE_HISTORY_COUNT + 1;
+// 本机与同步的历史窗口独立于界面展示的周期数量。
+pub(crate) const HISTORY_DAYS: u64 = 56;
+pub(crate) const SCAN_INTERVAL_SECONDS: f64 = 300.0;
+pub(crate) const WEEK_MINUTES: i64 = 7 * 24 * 60;
+pub(crate) const RESET_TOLERANCE_SECONDS: f64 = 60.0;
+pub(crate) const NEARBY_READING_SECONDS: f64 = 600.0;
+
+pub(crate) fn is_weekly(minutes: i64) -> bool {
+    (9_000..=11_000).contains(&minutes)
+}
 
 pub fn unix_seconds(time: SystemTime) -> Timestamp {
     match time.duration_since(UNIX_EPOCH) {
@@ -59,8 +73,6 @@ impl TokenBreakdown {
 #[serde(rename_all = "camelCase")]
 pub enum Status {
     LocalLive,
-    Calibrated,
-    PartiallyCalibrated,
     Stale,
     Unavailable,
 }
@@ -77,9 +89,13 @@ pub struct QuotaSnapshot {
 }
 
 impl QuotaSnapshot {
+    pub fn remaining_percent(&self) -> u8 {
+        (100.0 - self.used_percent).clamp(0.0, 100.0).round() as u8
+    }
+
     pub fn is_stale(&self, now: Timestamp) -> bool {
         let age = now - self.fetched_at;
-        now >= self.resets_at || !age.is_finite() || age.abs() > 600.0
+        now >= self.resets_at || !age.is_finite() || age.abs() > NEARBY_READING_SECONDS
     }
 }
 
@@ -106,13 +122,41 @@ pub struct QuotaConsumptionSegment {
     pub recorded_consumed_percent: Option<f64>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Recording {
+    #[default]
+    Complete,
+    Partial,
+    Missing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenReading {
+    pub coverage: Recording,
+    pub visible: bool,
+    pub duplicate_tokens: i64,
+}
+
+impl Default for TokenReading {
+    fn default() -> Self {
+        Self {
+            coverage: Recording::Complete,
+            visible: true,
+            duplicate_tokens: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageDay {
     pub day: NaiveDate,
     pub local_usage: TokenBreakdown,
-    pub official_tokens: Option<i64>,
     pub displayed_tokens: i64,
+    #[serde(default)]
+    pub reading: TokenReading,
     pub status: Status,
     pub quota_consumed_percent: Option<f64>,
     pub quota_segments: Option<Vec<QuotaConsumptionSegment>>,
@@ -127,6 +171,8 @@ pub struct CycleUsageDay {
     pub starts_at: Timestamp,
     pub ends_at: Timestamp,
     pub displayed_tokens: i64,
+    #[serde(default)]
+    pub reading: TokenReading,
     pub status: Status,
     pub quota_consumed_percent: Option<f64>,
     pub recorded_quota_consumed_percent: Option<f64>,
@@ -139,6 +185,8 @@ pub struct QuotaCycle {
     pub ends_at: Timestamp,
     pub usage: TokenBreakdown,
     pub displayed_tokens: i64,
+    #[serde(default)]
+    pub reading: TokenReading,
     pub status: Status,
     pub boundary_is_estimated: bool,
     pub quota_used_percent: Option<f64>,
@@ -178,25 +226,79 @@ pub struct FileCursor {
     pub model: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct OfficialUsageDay {
-    pub day: NaiveDate,
-    pub tokens: i64,
-    pub fetched_at: Timestamp,
-}
-
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum FailureSource {
     AccountInitialization,
     RateLimits,
-    OfficialUsage,
     SessionIndexing,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RefreshState {
     pub last_successful_quota_refresh_at: Option<Timestamp>,
-    pub last_successful_official_usage_refresh_at: Option<Timestamp>,
     pub consecutive_failure_count: i64,
     pub failed_sources: HashSet<FailureSource>,
+}
+
+pub(crate) const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Coverage {
+    pub from_ms: i64,
+    pub to_ms: i64,
+}
+
+impl Coverage {
+    pub(crate) fn contains(self, other: Self) -> bool {
+        self.from_ms <= other.from_ms && other.to_ms <= self.to_ms
+    }
+}
+
+pub(crate) fn ceil_millis(time: Timestamp) -> Option<i64> {
+    safe_millis((time * 1000.0).ceil())
+}
+
+pub(crate) fn floor_millis(time: Timestamp) -> Option<i64> {
+    safe_millis((time * 1000.0).floor())
+}
+
+fn safe_millis(value: f64) -> Option<i64> {
+    (-MAX_SAFE_INTEGER as f64..=MAX_SAFE_INTEGER as f64)
+        .contains(&value)
+        .then_some(value as i64)
+}
+
+/// An export from the local SQLite store. The server cache is never consulted here.
+#[derive(Clone)]
+pub struct LocalUsageData {
+    pub now: Timestamp,
+    pub snapshot: UsageSnapshot,
+    pub events: Arc<Vec<StoredUsageEvent>>,
+    pub quota_history: Arc<Vec<QuotaSnapshot>>,
+    pub failed_sources: HashSet<FailureSource>,
+    pub coverage: Option<Coverage>,
+    pub history_start: Timestamp,
+}
+
+impl UsageSnapshot {
+    // 仅在没有新增观测、跨日、重置或过期的区间内移动当前分段的右端点。
+    pub(crate) fn advance_clock(&mut self, previous: Timestamp, now: Timestamp) {
+        for day in std::iter::once(&mut self.today).chain(self.recent_days.last_mut()) {
+            if let Some(last) = day.quota_segments.as_mut().and_then(|s| s.last_mut())
+                && last.ends_at == previous
+            {
+                last.ends_at = now;
+            }
+        }
+        if let Some(day) = self
+            .current_cycle
+            .as_mut()
+            .and_then(|c| c.daily_usage.as_mut())
+            .and_then(|s| s.last_mut())
+            && day.ends_at == previous
+        {
+            day.ends_at = now;
+        }
+    }
 }

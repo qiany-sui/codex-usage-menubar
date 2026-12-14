@@ -5,13 +5,12 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::ser::{Formatter, Serializer};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::io::{self, Write};
 use uuid::Uuid;
 
 pub(super) const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RECORDS: usize = 50_000;
-const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+use crate::model::{Coverage, MAX_SAFE_INTEGER};
 pub(super) const DAY_MS: i64 = 86_400_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -108,13 +107,6 @@ pub(super) fn canonical_url(value: &str) -> Result<Url> {
     Url::parse(canonical).map_err(|_| anyhow::anyhow!("invalid sync server URL"))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Coverage {
-    pub from_ms: i64,
-    pub to_ms: i64,
-}
-
 impl Coverage {
     fn validate(self, start: i64) -> Result<()> {
         ensure!(
@@ -122,10 +114,6 @@ impl Coverage {
             "invalid sync day coverage"
         );
         Ok(())
-    }
-
-    pub(super) fn contains(self, other: Self) -> bool {
-        self.from_ms <= other.from_ms && other.to_ms <= self.to_ms
     }
 }
 
@@ -160,7 +148,9 @@ impl SyncEvent {
         let signature = self
             .id
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| {
                 let nibble = |byte| match byte {
                     b'0'..=b'9' => byte - b'0',
@@ -251,7 +241,7 @@ impl Entry {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Upload {
     pub protocol_version: i64,
@@ -313,7 +303,7 @@ impl Upload {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct DayDocument {
     #[serde(flatten)]
@@ -417,63 +407,7 @@ fn strict_quotas<'de, D: serde::Deserializer<'de>>(
         .collect())
 }
 
-pub(super) fn upload_days(
-    local: &super::LocalUsageData,
-    device: &SyncDevice,
-) -> BTreeMap<NaiveDate, Upload> {
-    let mut days = BTreeMap::new();
-    if let Some(coverage) = local.coverage
-        && let (Some(first), Some(last)) = (
-            utc_day(coverage.from_ms),
-            utc_day(coverage.to_ms.saturating_sub(1)),
-        )
-    {
-        for day in first.iter_days().take_while(|day| *day <= last) {
-            let Ok(start) = day_start(day) else { break };
-            days.insert(
-                day,
-                Upload {
-                    protocol_version: 1,
-                    device: device.clone(),
-                    day,
-                    coverage: Coverage {
-                        from_ms: start.max(coverage.from_ms),
-                        to_ms: (start + DAY_MS).min(coverage.to_ms),
-                    },
-                    events: Vec::new(),
-                    quota_snapshots: Vec::new(),
-                },
-            );
-        }
-        for event in &local.events {
-            if event.occurred_at < coverage.from_ms as f64 / 1000.0 {
-                continue;
-            }
-            let event = SyncEvent::from(event);
-            if let Some(day) = utc_day(event.occurred_at_ms).and_then(|day| days.get_mut(&day)) {
-                day.events.push(event);
-            }
-        }
-        for quota in &local.quota_history {
-            if quota.fetched_at < coverage.from_ms as f64 / 1000.0 {
-                continue;
-            }
-            if let Some(day) = floor_millis(quota.fetched_at)
-                .and_then(utc_day)
-                .and_then(|day| days.get_mut(&day))
-            {
-                day.quota_snapshots.push(quota.clone());
-            }
-        }
-        for upload in days.values_mut() {
-            upload.events.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-            upload.quota_snapshots.sort_unstable_by(quota_order);
-        }
-    }
-    days
-}
-
-fn quota_order(a: &QuotaSnapshot, b: &QuotaSnapshot) -> std::cmp::Ordering {
+pub(super) fn quota_order(a: &QuotaSnapshot, b: &QuotaSnapshot) -> std::cmp::Ordering {
     a.limit_id
         .encode_utf16()
         .cmp(b.limit_id.encode_utf16())
@@ -488,7 +422,7 @@ pub(super) fn utc_day(ms: i64) -> Option<NaiveDate> {
     Some(DateTime::from_timestamp_millis(ms)?.date_naive())
 }
 
-fn day_start(day: NaiveDate) -> Result<i64> {
+pub(super) fn day_start(day: NaiveDate) -> Result<i64> {
     ensure!((0..=9999).contains(&day.year()), "invalid UTC day");
     Ok(day
         .and_hms_opt(0, 0, 0)
@@ -506,20 +440,6 @@ fn parse_day<'de, D: serde::Deserializer<'de>>(
         return Err(serde::de::Error::custom("invalid UTC day"));
     }
     Ok(day)
-}
-
-pub(crate) fn ceil_millis(time: Timestamp) -> Option<i64> {
-    safe_millis((time * 1000.0).ceil())
-}
-
-pub(crate) fn floor_millis(time: Timestamp) -> Option<i64> {
-    safe_millis((time * 1000.0).floor())
-}
-
-fn safe_millis(value: f64) -> Option<i64> {
-    (-MAX_SAFE_INTEGER as f64..=MAX_SAFE_INTEGER as f64)
-        .contains(&value)
-        .then_some(value as i64)
 }
 
 fn text_length(value: &str, max: usize) -> bool {

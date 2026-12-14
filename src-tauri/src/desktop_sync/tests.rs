@@ -316,3 +316,111 @@ fn missing_saved_credential_can_be_replaced_but_not_reused() -> anyhow::Result<(
     );
     Ok(())
 }
+
+#[test]
+fn slow_sync_preserves_new_local_events_and_rejects_invalidated_results() -> anyhow::Result<()> {
+    use super::{DeviceSync, SyncWorker};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+    use usage_core::service::{RefreshReason, UsageService};
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let path = root.join("settings.json");
+    let mut settings = SyncSettings::load(&path).map_err(anyhow::Error::msg)?;
+    let mut credentials = TestCredentials::default();
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let server = format!("http://{}", listener.local_addr()?);
+    settings
+        .save(&path, &mut credentials, input(&server, FIRST_TOKEN))
+        .map_err(anyhow::Error::msg)?;
+    let (entered, request) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let server = std::thread::spawn(move || -> anyhow::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        stream.set_read_timeout(Some(TIMEOUT))?;
+        for line in BufReader::new(&stream).lines() {
+            if line?.is_empty() {
+                break;
+            }
+        }
+        entered.send(())?;
+        resume.recv_timeout(TIMEOUT)?;
+        let body = r#"{"protocolVersion":1,"entries":[]}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )?;
+        Ok(())
+    });
+    let (send, receive) = mpsc::channel();
+    let mut sync = DeviceSync {
+        path,
+        settings: Ok(settings),
+        worker: SyncWorker::spawn(root.join("cache"), Arc::default(), credentials, move |v| {
+            let _ = send.send(v);
+        }),
+        syncing: false,
+        last_attempt: None,
+        open_error: None,
+        remote: None,
+    };
+    let clock = 1_704_110_400.;
+    fs::create_dir(root.join("sessions"))?;
+    let mut core = UsageService::open(
+        &root.join("stats.sqlite"),
+        root.to_owned(),
+        Some(root.to_owned()),
+    )?;
+    let prior = core.local_usage(clock)?;
+    sync.start(&prior, false);
+    assert!(!sync.due(true), "only one simultaneous transfer");
+    let preview = receive.recv_timeout(TIMEOUT)?;
+    assert!(sync.accept(*preview));
+    assert!(sync.syncing());
+    request.recv_timeout(TIMEOUT)?;
+    // 模拟服务仍等着许可才返回，此时本机设置和采集都必须可以继续执行。
+    assert!(sync.settings().map_err(anyhow::Error::msg)?.enabled);
+    let line = serde_json::json!({
+        "timestamp": "2024-01-01T11:59:59Z","type":"event_msg",
+        "payload":{"type":"token_count","info":{"last_token_usage":{
+            "input_tokens":125,"cached_input_tokens":2,"output_tokens":5
+        }}}
+    });
+    fs::write(root.join("sessions/new.jsonl"), format!("{line}\n"))?;
+    core.refresh(RefreshReason::SessionsChanged, clock, |_| {})?;
+    let latest = core.local_usage(clock)?;
+    assert_eq!(latest.events.len(), 1);
+    release.send(())?;
+    server.join().unwrap()?;
+    let response = receive.recv_timeout(TIMEOUT)?;
+    assert!(sync.accept(*response));
+    assert!(!sync.syncing());
+    assert!(sync.due(true));
+    assert!(!sync.due(false), "scheduled requests are throttled");
+    let view = sync.presentation(&latest);
+    assert_eq!(view.sync.error, None);
+    assert!(view.combined_available);
+    assert_eq!(view.snapshot.today.displayed_tokens, 130);
+
+    // 旧配置的结果即使已在消息队列里，切换后也必须丢弃。
+    let stale = super::SyncUpdate {
+        generation: 0,
+        remote: Err("old settings"),
+        finished: true,
+    };
+    sync.invalidate();
+    assert!(!sync.accept(stale));
+    assert!(sync.due(false));
+    assert!(sync.presentation(&latest).sync.error.is_none());
+    drop(sync);
+    assert!(matches!(
+        receive.recv_timeout(TIMEOUT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    Ok(())
+}

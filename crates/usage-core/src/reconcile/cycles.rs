@@ -1,8 +1,8 @@
-use super::{CYCLE_HISTORY_COUNT, NEARBY_READING_SECONDS, cycle_events, timestamp_key};
+use super::{NEARBY_READING_SECONDS, cycle_events, timestamp_key};
 use crate::model::{QuotaCycle, QuotaReading, QuotaSnapshot, Status, StoredUsageEvent, Timestamp};
 use std::collections::{BTreeMap, HashMap};
 
-pub(super) const RESET_TOLERANCE_SECONDS: f64 = 60.0;
+pub(super) use crate::model::RESET_TOLERANCE_SECONDS;
 
 pub fn update_cycles(
     existing: &[QuotaCycle],
@@ -36,8 +36,8 @@ fn cycle_boundaries(
         cycles.push(empty_cycle(quota_start, quota.resets_at, false));
     }
 
-    let max_cycles = CYCLE_HISTORY_COUNT + 1;
-    if (9_000..=11_000).contains(&quota.window_duration_minutes) {
+    let max_cycles = crate::model::CYCLE_COUNT;
+    if crate::model::is_weekly(quota.window_duration_minutes) {
         let duration = quota.window_duration_minutes as f64 * 60.0;
         while cycles.len() < max_cycles {
             let end = cycles[0].starts_at;
@@ -54,6 +54,7 @@ fn cycle_boundaries(
 }
 
 pub(crate) fn recalculate_cycle_usage(cycles: &mut [QuotaCycle], events: &[StoredUsageEvent]) {
+    debug_assert!(events.is_sorted_by(|a, b| a.occurred_at <= b.occurred_at));
     for cycle in cycles {
         cycle.usage = cycle_events(cycle, events).fold(Default::default(), |usage, event| {
             usage.saturating_add(event.usage)
@@ -197,6 +198,7 @@ fn empty_cycle(
     boundary_is_estimated: bool,
 ) -> QuotaCycle {
     QuotaCycle {
+        reading: Default::default(),
         starts_at,
         ends_at,
         usage: Default::default(),

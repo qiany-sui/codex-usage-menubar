@@ -2,13 +2,14 @@ use super::protocol::{DayDocument, DayKey, Entry, MAX_BYTES};
 use anyhow::{Result, ensure};
 use chrono::NaiveDate;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub(super) struct CachedDay {
     pub entry: Option<Entry>,
-    pub document: Option<DayDocument>,
+    pub document: Option<Arc<DayDocument>>,
     pub sent: Option<(String, String)>,
     pub upload_attempts: i64,
     pub download_attempts: i64,
@@ -112,7 +113,7 @@ impl Cache {
                     key,
                     CachedDay {
                         entry,
-                        document,
+                        document: document.map(Arc::new),
                         sent,
                         upload_attempts: row.get(6)?,
                         download_attempts: row.get(7)?,
@@ -131,7 +132,7 @@ impl Cache {
             .map(|day| day.to_string())
             .unwrap_or_default();
         let count = self.db.query_row(
-            "SELECT COUNT(*) FROM (SELECT device, day FROM pending WHERE day >= ? GROUP BY device, day)",
+            "SELECT COUNT(DISTINCT day) FROM pending WHERE day >= ?",
             [from],
             |row| row.get::<_, i64>(0),
         )?;
@@ -144,15 +145,25 @@ impl Cache {
         verified_range: Option<(NaiveDate, NaiveDate)>,
         keys: impl IntoIterator<Item = &'a DayKey>,
     ) -> Result<()> {
+        let wanted: BTreeSet<_> = keys.into_iter().map(|key| key.1).collect();
         let tx = self.db.transaction()?;
         if let Some((from, to)) = verified_range {
-            tx.execute(
-                "DELETE FROM pending WHERE device = ? AND day BETWEEN ? AND ? AND is_upload = 1",
-                params![device_id, from.to_string(), to.to_string()],
-            )?;
+            let mut statement = tx.prepare_cached("SELECT day FROM pending WHERE device = ? AND day BETWEEN ? AND ? AND is_upload = 1")?;
+            let recorded = statement
+                .query_map(
+                    params![device_id, from.to_string(), to.to_string()],
+                    |row| row.get::<_, String>(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for text in recorded {
+                let day = text.parse::<NaiveDate>()?;
+                if !wanted.contains(&day) {
+                    set_pending(&tx, device_id, day, true, false)?;
+                }
+            }
         }
-        for key in keys {
-            set_pending(&tx, &key.0, key.1, true, true)?;
+        for day in wanted {
+            set_pending(&tx, device_id, day, true, true)?;
         }
         tx.commit()?;
         Ok(())
@@ -163,17 +174,34 @@ impl Cache {
         from: NaiveDate,
         entries: impl IntoIterator<Item = Entry>,
     ) -> Result<()> {
-        let entries: Vec<_> = entries.into_iter().collect();
+        let mut retained = BTreeSet::new();
+        let changed: Vec<_> = entries
+            .into_iter()
+            .filter(|entry| {
+                let key = entry.key();
+                let previous = self.days.get(&key).and_then(|row| row.entry.as_ref());
+                retained.insert(key);
+                previous != Some(entry)
+            })
+            .collect();
+        let removed: Vec<_> = self
+            .days
+            .iter()
+            .filter(|(key, row)| key.1 >= from && row.entry.is_some() && !retained.contains(*key))
+            .map(|(key, _)| key.clone())
+            .collect();
+        if self.has_manifest && removed.is_empty() && changed.is_empty() {
+            return Ok(());
+        }
         let tx = self.db.transaction()?;
-        tx.execute(
-            "UPDATE days SET entry = NULL WHERE day >= ? AND entry IS NOT NULL",
-            [from.to_string()],
-        )?;
-        tx.execute(
-            "DELETE FROM pending WHERE day >= ? AND is_upload = 0",
-            [from.to_string()],
-        )?;
-        for entry in &entries {
+        for (device, day) in &removed {
+            tx.execute(
+                "UPDATE days SET entry = NULL WHERE device = ? AND day = ?",
+                params![device, day.to_string()],
+            )?;
+            set_pending(&tx, device, *day, false, false)?;
+        }
+        for entry in &changed {
             let applied = should_apply(self.days.get(&entry.key()), entry);
             let bytes = serde_json::to_vec(entry)?;
             tx.execute(
@@ -187,20 +215,18 @@ impl Cache {
                     applied.then_some(&bytes)
                 ],
             )?;
-            if !applied {
-                set_pending(&tx, &entry.device.id, entry.day, false, true)?;
-            }
+            set_pending(&tx, &entry.device.id, entry.day, false, !applied)?;
         }
         // 空清单也是已知状态；和清单内容一起提交，日期传输失败仍可恢复。
         tx.execute("INSERT OR IGNORE INTO last_sync (id) VALUES (1)", [])?;
         tx.commit()?;
         self.has_manifest = true;
-        for ((_, day), row) in &mut self.days {
-            if *day >= from {
+        for key in removed {
+            if let Some(row) = self.days.get_mut(&key) {
                 row.entry = None;
             }
         }
-        for entry in entries {
+        for entry in changed {
             self.observe_entry(entry);
         }
         Ok(())
@@ -247,7 +273,7 @@ impl Cache {
         )?;
         set_pending(&tx, &expected.device.id, expected.day, false, false)?;
         tx.commit()?;
-        self.days.entry(expected.key()).or_default().document = Some(document);
+        self.days.entry(expected.key()).or_default().document = Some(Arc::new(document));
         Ok(())
     }
 
@@ -282,8 +308,12 @@ impl Cache {
 
     fn observe_entry(&mut self, entry: Entry) {
         let row = self.days.entry(entry.key()).or_default();
-        if let Some(document) = &mut row.document {
-            apply_metadata(document, &entry);
+        if let Some(document) = &mut row.document
+            && same_content(document, &entry)
+            && (document.upload.coverage != entry.coverage
+                || document.updated_at != entry.updated_at)
+        {
+            apply_metadata(Arc::make_mut(document), &entry);
         }
         row.entry = Some(entry);
     }

@@ -1,6 +1,5 @@
-use crate::model::{OfficialUsageDay, QuotaSnapshot, unix_seconds};
+use crate::model::{QuotaSnapshot, unix_seconds};
 use anyhow::{Context, Result, bail};
-use chrono::{Datelike, NaiveDate};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -25,11 +24,6 @@ const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_PENDING_MESSAGES: usize = 128;
 const MAX_MESSAGE_BYTES: u64 = 16 * 1024 * 1024;
 
-pub struct OfficialDays {
-    pub days: Vec<OfficialUsageDay>,
-    pub had_invalid_bucket: bool,
-}
-
 pub struct AppServer {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
@@ -43,30 +37,15 @@ pub struct AppServer {
 }
 
 impl AppServer {
-    pub fn available() -> bool {
-        find_executable().is_some()
-    }
-
-    pub fn connect(codex_home: Option<&Path>) -> Result<Self> {
-        Self::connect_with_cancellation(codex_home, None)
-    }
-
     pub fn connect_interruptible(
         codex_home: Option<&Path>,
         cancellation: Arc<AtomicBool>,
     ) -> Result<Self> {
-        Self::connect_with_cancellation(codex_home, Some(cancellation))
-    }
-
-    fn connect_with_cancellation(
-        codex_home: Option<&Path>,
-        cancellation: Option<Arc<AtomicBool>>,
-    ) -> Result<Self> {
-        check_cancelled(cancellation.as_deref())?;
+        check_cancelled(Some(&cancellation))?;
         let executable = find_executable().context("Codex CLI was not found")?;
         let mut command = Command::new(executable);
         command.arg("app-server");
-        Self::start(command, codex_home, REQUEST_TIMEOUT, cancellation)
+        Self::start(command, codex_home, REQUEST_TIMEOUT, Some(cancellation))
     }
 
     fn start(
@@ -145,15 +124,7 @@ impl AppServer {
     }
 
     pub fn read_quota(&mut self, fetched_at: f64) -> Result<Option<QuotaSnapshot>> {
-        self.read_quota_with_timeout(fetched_at, self.timeout)
-    }
-
-    pub fn read_quota_with_timeout(
-        &mut self,
-        fetched_at: f64,
-        timeout: Duration,
-    ) -> Result<Option<QuotaSnapshot>> {
-        self.read_quota_request(fetched_at, timeout, true)
+        self.read_quota_request(fetched_at, self.timeout, true)
     }
 
     pub fn capture_quota(
@@ -178,11 +149,6 @@ impl AppServer {
         // A full response supersedes patches delivered before it on the same stream.
         self.updates.clear();
         Ok(quota)
-    }
-
-    pub fn read_official_days(&mut self, fetched_at: f64) -> Result<OfficialDays> {
-        let response = self.request("account/usage/read", None, self.timeout, true)?;
-        official_days(response, fetched_at)
     }
 
     pub fn quota_notifications(&mut self) -> Vec<QuotaSnapshot> {
@@ -378,34 +344,4 @@ fn receive_stdout(mut stdout: impl BufRead, sender: SyncSender<Incoming>) {
             return;
         }
     }
-}
-
-fn official_days(value: Value, fetched_at: f64) -> Result<OfficialDays> {
-    let buckets = value["dailyUsageBuckets"]
-        .as_array()
-        .context("Codex account response has no daily usage buckets")?;
-    let mut days = Vec::with_capacity(buckets.len());
-    let mut had_invalid_bucket = false;
-    for bucket in buckets {
-        match (
-            bucket["startDate"].as_str().and_then(strict_day),
-            bucket["tokens"].as_i64(),
-        ) {
-            (Some(day), Some(tokens)) if tokens >= 0 => days.push(OfficialUsageDay {
-                day,
-                tokens,
-                fetched_at,
-            }),
-            _ => had_invalid_bucket = true,
-        }
-    }
-    Ok(OfficialDays {
-        days,
-        had_invalid_bucket,
-    })
-}
-
-fn strict_day(value: &str) -> Option<NaiveDate> {
-    let day = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
-    ((1..=9999).contains(&day.year()) && day.format("%Y-%m-%d").to_string() == value).then_some(day)
 }

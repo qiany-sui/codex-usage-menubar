@@ -93,7 +93,7 @@ fn legacy_swift_schemas_replay_cursors_once_and_backfill_existing_events() -> Re
         assert_eq!(reset.model, None);
         assert_eq!(store.latest_quota()?, Some(quota(90.25, 10.0)));
         assert_eq!(
-            store.quota_history(0.0, 100.0, "codex")?.len(),
+            crate::service::quota_history(&store, 0.0, 100.0, "codex")?.len(),
             1 + version / 2
         );
         assert_eq!(
@@ -176,7 +176,7 @@ fn cursor_write_failure_rolls_back_events_and_session_quota() -> Result<()> {
     );
     assert_eq!(store.events(0.0, 200.0)?, vec![]);
     assert_eq!(
-        store.quota_history(0.0, 200.0, "codex")?,
+        crate::service::quota_history(&store, 0.0, 200.0, "codex")?,
         vec![quota(150.0, 20.0)]
     );
     assert_eq!(store.cursor(&previous.path_hash)?, Some(previous));
@@ -194,7 +194,7 @@ fn quota_collisions_preserve_polled_readings_and_filter_stale_session_values() -
     ];
     store.ingest(&[], &quotas, &cursor())?;
     assert_eq!(store.latest_quota()?, None);
-    assert!(store.quota_history(0.0, 200.0, "codex")?.is_empty());
+    assert!(crate::service::quota_history(&store, 0.0, 200.0, "codex")?.is_empty());
     store.save_quota(&quota(90.0, 8.0))?;
     store.save_quota(&quota(140.0, 20.0))?;
     store.ingest(
@@ -204,15 +204,18 @@ fn quota_collisions_preserve_polled_readings_and_filter_stale_session_values() -
     )?;
     assert_eq!(store.latest_quota()?, Some(quota(140.0, 20.0)));
     assert_eq!(
-        store.quota_history(120.0, 140.0, "codex")?,
+        crate::service::quota_history(&store, 120.0, 140.0, "codex")?,
         vec![quota(90.0, 8.0), quota(120.0, 12.0), quota(140.0, 20.0)],
     );
-    store.prune_usage(130.0, day())?;
+    crate::service::prune_local_usage(&mut store, 130.0)?;
     assert_eq!(
-        store.quota_history(130.0, 150.0, "codex")?,
+        crate::service::quota_history(&store, 130.0, 150.0, "codex")?,
         vec![quota(120.0, 12.0), quota(140.0, 20.0)]
     );
-    assert_eq!(store.quota_history(0.0, 150.0, "other")?, vec![]);
+    assert_eq!(
+        crate::service::quota_history(&store, 0.0, 150.0, "other")?,
+        vec![]
+    );
     let anchor: i64 = store.connection.query_row(
         "SELECT count(*) FROM quota_snapshots WHERE fetched_at = 90 AND is_from_session = 0",
         [],
@@ -234,24 +237,15 @@ fn swift_v3_rows_and_rust_updates_keep_the_same_storage_format() -> Result<()> {
     assert_eq!(store.latest_quota()?, Some(quota(90.25, 10.0)));
     let state = store.refresh_state()?;
     assert_eq!(state.last_successful_quota_refresh_at, Some(101.5));
-    assert_eq!(state.last_successful_official_usage_refresh_at, None);
     assert_eq!(state.consecutive_failure_count, 2);
     assert_eq!(
         state.failed_sources,
         [FailureSource::RateLimits, FailureSource::SessionIndexing].into()
     );
-    let mut days = store.official_days()?;
-    assert_eq!(
-        days[0],
-        OfficialUsageDay {
-            day: day(),
-            tokens: 12,
-            fetched_at: 100.25
-        }
-    );
+    fixture.execute("UPDATE refresh_state SET official_usage_failed = 1, last_successful_official_usage_refresh_at = 130.25",[])?;
     let mut cycles = store.cycles()?;
     assert_eq!(cycles[0].usage, tokens());
-    assert_eq!(cycles[0].status, Status::PartiallyCalibrated);
+    assert_eq!(cycles[0].status, Status::LocalLive);
     assert!(cycles[0].boundary_is_estimated);
     assert_eq!(cycles[0].last_recorded_quota, None);
 
@@ -262,18 +256,12 @@ fn swift_v3_rows_and_rust_updates_keep_the_same_storage_format() -> Result<()> {
     );
     assert_eq!(store.cycles()?, cycles);
     cycles[0].status = Status::LocalLive;
-    days[0].tokens = 14;
     store.replace_cycles(&cycles)?;
-    store.upsert_official_days(&days)?;
-    store.save_refresh_state(&RefreshState {
-        failed_sources: [FailureSource::OfficialUsage].into(),
-        last_successful_official_usage_refresh_at: Some(130.25),
-        ..state
-    })?;
+    store.save_refresh_state(&state)?;
     assert_eq!(
         fixture.query_row("SELECT tokens FROM official_usage_days", [], |row| row
             .get::<_, i64>(0))?,
-        14
+        12
     );
     assert_eq!(
         fixture.query_row("SELECT status FROM quota_cycles", [], |row| row
@@ -288,12 +276,15 @@ fn swift_v3_rows_and_rust_updates_keep_the_same_storage_format() -> Result<()> {
         )?,
         1
     );
-    store.prune_usage(100.25, day())?;
+    crate::service::prune_local_usage(&mut store, 100.25)?;
     assert_eq!(store.events(100.25, 101.0)?, vec![event()]);
-    assert_eq!(store.official_days()?, days);
-    store.prune_usage(100.5, day().succ_opt().unwrap())?;
+    crate::service::prune_local_usage(&mut store, 100.5)?;
     assert!(store.events(100.25, 101.0)?.is_empty());
-    assert!(store.official_days()?.is_empty());
+    assert_eq!(
+        fixture.query_row("SELECT tokens FROM official_usage_days", [], |row| row
+            .get::<_, i64>(0))?,
+        12
+    );
     assert_eq!(store.cursor(&[0x00, 0x42])?, Some(cursor()));
     assert_eq!(store.latest_quota()?, Some(quota(90.25, 10.0)));
     Ok(())
@@ -310,5 +301,99 @@ fn validates_batches_and_rejects_noncanonical_stored_days() -> Result<()> {
         "INSERT INTO usage_events VALUES (x'01', 100, '2024-2-29', 1, 0, 0, NULL);",
     )?;
     assert!(store.events(0.0, 200.0).is_err());
+    Ok(())
+}
+
+#[test]
+fn checkpoint_failure_rolls_back_rewrite_and_preserves_old_sources() -> Result<()> {
+    let (_root, path) = database();
+    let mut store = Store::open(&path)?;
+    let prior = cursor();
+    store.ingest(&[event()], &[quota(140., 13.)], &prior)?;
+    let before = store.revision();
+    let fixture = Connection::open(&path)?;
+    fixture.execute_batch(
+        "CREATE TRIGGER reject_checkpoint BEFORE UPDATE ON session_checkpoints
+      BEGIN SELECT RAISE(ABORT, 'reject checkpoint'); END;",
+    )?;
+    let mut second = event();
+    second.signature[0] = 1;
+    let next = FileCursor {
+        committed_offset: 140,
+        ..prior.clone()
+    };
+    let checkpoint = SessionCheckpoint {
+        offset: 140,
+        digest: vec![1; 32],
+        invalid: false,
+        stamp: vec![2; 16],
+    };
+    assert!(
+        store
+            .ingest_session(
+                &[second],
+                &Default::default(),
+                &[quota(141., 14.)],
+                &next,
+                &checkpoint,
+                true
+            )
+            .is_err()
+    );
+    assert_eq!(store.events(0., 200.)?, vec![event()]);
+    assert_eq!(
+        store.session_checkpoint(&prior.path_hash)?.unwrap().offset,
+        prior.committed_offset
+    );
+    assert_eq!(store.cursor(&prior.path_hash)?, Some(prior));
+    assert_eq!(store.revision(), before);
+    assert_eq!(store.quota_readings(200., "codex")?.len(), 1);
+    assert_eq!(
+        fixture.query_row(
+            "SELECT COUNT(*) FROM event_origins WHERE active=1",
+            [],
+            |row| row.get::<_, i64>(0)
+        )?,
+        1
+    );
+    assert_eq!(schema_version(&fixture)?, 3);
+    Ok(())
+}
+
+#[test]
+fn preexisting_swift_event_is_not_reclassified_or_corrected_by_replays() -> Result<()> {
+    let (_root, path) = database();
+    let fixture = Connection::open(&path)?;
+    fixture.execute_batch(include_str!("swift_v3.sql"))?;
+    let mut store = Store::open(&path)?;
+    let mut conflicting = event();
+    conflicting.usage.input_tokens += 100;
+    let old = cursor();
+    store.ingest(&[conflicting], &[], &old)?;
+    assert!(store.session_checkpoint(&old.path_hash)?.unwrap().invalid);
+    assert_eq!(store.events(0., 200.)?, vec![event()]);
+    assert_eq!(
+        fixture.query_row("SELECT COUNT(*) FROM event_origins", [], |row| row
+            .get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn active_quota_identity_prevents_silent_replacement_at_the_same_time() -> Result<()> {
+    let mut store = Store::open(Path::new(":memory:"))?;
+    let first = quota(100., 10.);
+    store.save_quota(&first)?;
+    let version = store.revision();
+    store.save_quota(&first)?;
+    assert_eq!(store.revision(), version);
+    let different = QuotaSnapshot {
+        limit_id: "other".into(),
+        ..first.clone()
+    };
+    assert!(store.save_quota(&different).is_err());
+    assert!(store.save_quota(&quota(100., 20.)).is_err());
+    assert_eq!(store.latest_quota()?, Some(first));
     Ok(())
 }

@@ -1,0 +1,139 @@
+use std::fs;
+use std::path::Path;
+use usage_core::service::{RefreshReason, UsageService};
+
+const NOW: f64 = 1_704_110_400.0;
+
+fn record(minute: u32, count: i64) -> String {
+    serde_json::json!({
+        "timestamp": format!("2024-01-01T11:{minute:02}:00Z"),
+        "type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{
+            "input_tokens":count,"cached_input_tokens":0,"output_tokens":0
+        }}}
+    })
+    .to_string()
+        + "\n"
+}
+
+fn open(root: &Path) -> anyhow::Result<UsageService> {
+    UsageService::open(
+        &root.join("usage.sqlite"),
+        root.to_owned(),
+        Some(root.to_owned()),
+    )
+}
+
+fn refresh(service: &mut UsageService) -> anyhow::Result<i64> {
+    service.refresh(RefreshReason::SessionsChanged, NOW, |_| {})?;
+    assert!(!service.has_server());
+    Ok(service
+        .local_usage(NOW)?
+        .events
+        .iter()
+        .map(|v| v.usage.total())
+        .sum())
+}
+
+#[test]
+fn replay_with_missing_prefix_is_independent_of_file_order() -> anyhow::Result<()> {
+    let tail = record(2, 150);
+    let full = record(1, 100) + &tail;
+    for (first, second) in [(&full, &tail), (&tail, &full)] {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("sessions");
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("1.jsonl"), first)?;
+        fs::write(dir.join("2.jsonl"), second)?;
+        assert_eq!(refresh(&mut open(root.path())?)?, 150);
+        assert_eq!(refresh(&mut open(root.path())?)?, 150);
+    }
+    Ok(())
+}
+
+#[test]
+fn same_size_rewrite_replaces_only_the_rewritten_files_contribution() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("sessions");
+    fs::create_dir(&dir)?;
+    let path = dir.join("changed.jsonl");
+    fs::write(&path, record(1, 120))?;
+    assert_eq!(refresh(&mut open(root.path())?)?, 120);
+    fs::write(&path, record(2, 180))?;
+    assert_eq!(refresh(&mut open(root.path())?)?, 180);
+    fs::write(dir.join("backup.jsonl"), record(2, 180))?;
+    assert_eq!(refresh(&mut open(root.path())?)?, 180);
+    fs::write(&path, record(3, 200))?;
+    assert_eq!(refresh(&mut open(root.path())?)?, 380);
+    Ok(())
+}
+
+#[test]
+fn invalid_count_and_partial_tail_cannot_advance_scan_coverage() -> anyhow::Result<()> {
+    for contents in [record(1, -100), record(1, 100).trim_end().to_owned()] {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("sessions");
+        fs::create_dir(&dir)?;
+        let path = dir.join("active.jsonl");
+        fs::write(&path, contents)?;
+        let mut service = open(root.path())?;
+        for _ in 0..2 {
+            assert_eq!(refresh(&mut service)?, 0);
+            assert!(service.local_usage(NOW)?.coverage.is_none());
+        }
+        fs::write(&path, record(1, 100))?;
+        assert_eq!(refresh(&mut service)?, 100);
+        assert!(service.local_usage(NOW)?.coverage.is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn switching_home_keeps_device_history_and_resets_coverage_only() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let other = tempfile::tempdir()?;
+    for (home, count) in [(root.path(), 120), (other.path(), 230)] {
+        fs::create_dir(home.join("sessions"))?;
+        fs::write(home.join("sessions/active.jsonl"), record(1, count))?;
+    }
+    let mut service = open(root.path())?;
+    assert_eq!(refresh(&mut service)?, 120);
+    service.select_home(other.path().to_owned())?;
+    assert_eq!(service.local_usage(NOW)?.coverage, None);
+    assert_eq!(refresh(&mut service)?, 350);
+    service.select_home(root.path().to_owned())?;
+    assert_eq!(refresh(&mut service)?, 350);
+    Ok(())
+}
+
+#[test]
+fn changed_files_do_not_claim_a_full_scan_and_unknown_files_force_one() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("sessions");
+    fs::create_dir(&dir)?;
+    let first = dir.join("one.jsonl");
+    let second = dir.join("two.jsonl");
+    fs::write(&first, record(1, 120))?;
+    let mut service = open(root.path())?;
+    assert_eq!(refresh(&mut service)?, 120);
+    let before = service.local_usage(NOW)?.coverage;
+    fs::write(&first, record(1, 120) + &record(2, 150))?;
+    fs::write(&second, record(3, 40))?;
+    service.refresh_files(std::slice::from_ref(&first), NOW + 1.)?;
+    let data = service.local_usage(NOW + 1.)?;
+    assert_eq!(data.coverage, before);
+    assert_eq!(data.events.len(), 2);
+    service.refresh_files(&[second], NOW + 2.)?;
+    let data = service.local_usage(NOW + 2.)?;
+    assert!(data.coverage.unwrap().to_ms > before.unwrap().to_ms);
+    assert_eq!(data.events.len(), 3);
+    fs::write(&first, record(1, 120) + &record(2, 150) + &record(4, -1))?;
+    service.refresh_files(&[first], NOW + 3.)?;
+    let partial = service.local_usage(NOW + 3.)?;
+    assert_eq!(partial.coverage, data.coverage);
+    assert!(
+        partial
+            .failed_sources
+            .contains(&usage_core::model::FailureSource::SessionIndexing)
+    );
+    Ok(())
+}

@@ -1,9 +1,9 @@
 use crate::model::{
-    CycleUsageDay, FailureSource, ModelTokenUsage, OfficialUsageDay, QuotaCycle, QuotaSnapshot,
-    Status, StoredUsageEvent, Timestamp, TokenBreakdown, UsageDay, UsageSnapshot, local_day,
+    CycleUsageDay, FailureSource, ModelTokenUsage, QuotaCycle, QuotaSnapshot, Status,
+    StoredUsageEvent, Timestamp, TokenBreakdown, UsageDay, UsageSnapshot, local_day,
 };
 use chrono::{LocalResult, NaiveDate, NaiveTime, TimeDelta, TimeZone};
-use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 mod cycles;
 mod quota;
@@ -14,14 +14,12 @@ pub(crate) use cycles::{recalculate_cycle_usage, shared_cycles};
 pub use cycles::{reconciled_session_quota_history, update_cycles};
 use quota::QuotaObservations;
 
-const CYCLE_HISTORY_COUNT: usize = 8;
-const NEARBY_READING_SECONDS: f64 = 600.0;
+use crate::model::{CYCLE_HISTORY_COUNT, NEARBY_READING_SECONDS};
 
 pub struct SnapshotInput<'a> {
     pub now: Timestamp,
     pub quota: Option<&'a QuotaSnapshot>,
     pub events: &'a [StoredUsageEvent],
-    pub official_days: &'a [OfficialUsageDay],
     pub cycles: &'a [QuotaCycle],
     pub last_updated_at: Timestamp,
     pub quota_history: &'a [QuotaSnapshot],
@@ -31,9 +29,13 @@ pub struct SnapshotInput<'a> {
 pub fn snapshot(input: SnapshotInput<'_>, timezone: &impl TimeZone) -> UsageSnapshot {
     let today =
         local_day(input.now, timezone).unwrap_or_else(|| NaiveDate::from_ymd_opt(1, 1, 1).unwrap());
-    let today_start = day_start(today, timezone).unwrap_or(input.now);
+    debug_assert!(
+        input.cycles.is_empty()
+            || input
+                .events
+                .is_sorted_by(|a, b| a.occurred_at <= b.occurred_at)
+    );
     let usage_by_day = aggregate_by_day_and_model(input.events);
-    let official_by_day = latest_official_days(input.official_days);
     let observations =
         QuotaObservations::new(input.quota, input.quota_history, input.now, input.cycles);
     let mut recent_days = Vec::new();
@@ -43,12 +45,7 @@ pub fn snapshot(input: SnapshotInput<'_>, timezone: &impl TimeZone) -> UsageSnap
         .filter_map(|date| day_start(date, timezone).map(|start| (date, start)));
     let mut next_start = next_day_start(today, timezone).map(|(_, start)| start);
     for (date, start) in dates.take(7) {
-        let mut day = usage_day(
-            date,
-            today,
-            usage_by_day.get(&date),
-            official_by_day.get(&date).copied(),
-        );
+        let mut day = usage_day(date, usage_by_day.get(&date));
         if let Some(next) = next_start {
             observations.apply_to_day(&mut day, start, next.min(input.now));
         }
@@ -56,15 +53,10 @@ pub fn snapshot(input: SnapshotInput<'_>, timezone: &impl TimeZone) -> UsageSnap
         recent_days.push(day);
     }
     recent_days.reverse();
-    let today = recent_days.last().cloned().unwrap_or_else(|| {
-        usage_day(
-            today,
-            today,
-            usage_by_day.get(&today),
-            official_by_day.get(&today).copied(),
-        )
-    });
-
+    let today = recent_days
+        .last()
+        .cloned()
+        .unwrap_or_else(|| usage_day(today, usage_by_day.get(&today)));
     let mut current_cycle: Option<QuotaCycle> = None;
     let mut cycle_history = Vec::new();
     for cycle in input.cycles.iter().filter(|cycle| {
@@ -73,15 +65,7 @@ pub fn snapshot(input: SnapshotInput<'_>, timezone: &impl TimeZone) -> UsageSnap
         if cycle.starts_at > input.now {
             continue;
         }
-        let reconciled = reconcile_cycle(
-            cycle,
-            input.events,
-            input.now,
-            today_start,
-            timezone,
-            &official_by_day,
-            &observations,
-        );
+        let reconciled = reconcile_cycle(cycle, input.events, input.now, timezone, &observations);
         if reconciled.ends_at <= input.now {
             cycle_history.push(reconciled);
         } else if reconciled.starts_at <= input.now
@@ -99,13 +83,6 @@ pub fn snapshot(input: SnapshotInput<'_>, timezone: &impl TimeZone) -> UsageSnap
         match input.quota {
             None => Status::Unavailable,
             Some(quota) if quota.is_stale(input.now) => Status::Stale,
-            Some(_)
-                if current_cycle
-                    .as_ref()
-                    .is_some_and(|cycle| cycle.status == Status::PartiallyCalibrated) =>
-            {
-                Status::PartiallyCalibrated
-            }
             Some(_) => Status::LocalLive,
         }
     } else {
@@ -144,12 +121,7 @@ fn aggregate_by_day_and_model(events: &[StoredUsageEvent]) -> HashMap<NaiveDate,
     days
 }
 
-fn usage_day(
-    date: NaiveDate,
-    today: NaiveDate,
-    by_model: Option<&UsageByModel<'_>>,
-    official_tokens: Option<i64>,
-) -> UsageDay {
+fn usage_day(date: NaiveDate, by_model: Option<&UsageByModel<'_>>) -> UsageDay {
     let mut model_usage: Vec<_> = by_model
         .into_iter()
         .flatten()
@@ -170,17 +142,12 @@ fn usage_day(
         .fold(TokenBreakdown::default(), |total, model| {
             total.saturating_add(model.usage)
         });
-    let calibrated = if date < today { official_tokens } else { None };
     UsageDay {
+        reading: Default::default(),
         day: date,
         local_usage,
-        official_tokens,
-        displayed_tokens: calibrated.unwrap_or_else(|| local_usage.total()),
-        status: if calibrated.is_some() {
-            Status::Calibrated
-        } else {
-            Status::LocalLive
-        },
+        displayed_tokens: local_usage.total(),
+        status: Status::LocalLive,
         quota_consumed_percent: None,
         quota_segments: None,
         recorded_quota_consumed_percent: None,
@@ -188,37 +155,11 @@ fn usage_day(
     }
 }
 
-fn latest_official_days(days: &[OfficialUsageDay]) -> HashMap<NaiveDate, i64> {
-    let mut latest: HashMap<_, (_, Option<_>)> = HashMap::new();
-    for day in days.iter().filter(|day| day.fetched_at.is_finite()) {
-        match latest.entry(day.day) {
-            Entry::Vacant(entry) => {
-                entry.insert((day.fetched_at, Some(day.tokens)));
-            }
-            Entry::Occupied(mut entry) => {
-                let (fetched_at, tokens) = entry.get_mut();
-                if day.fetched_at > *fetched_at {
-                    *fetched_at = day.fetched_at;
-                    *tokens = Some(day.tokens);
-                } else if day.fetched_at == *fetched_at && *tokens != Some(day.tokens) {
-                    *tokens = None;
-                }
-            }
-        }
-    }
-    latest
-        .into_iter()
-        .filter_map(|(day, (_, tokens))| tokens.map(|tokens| (day, tokens)))
-        .collect()
-}
-
 fn reconcile_cycle(
     original: &QuotaCycle,
     events: &[StoredUsageEvent],
     now: Timestamp,
-    today_start: Timestamp,
     timezone: &impl TimeZone,
-    official_by_day: &HashMap<NaiveDate, i64>,
     observations: &QuotaObservations,
 ) -> QuotaCycle {
     let matching_start = observations.matching_start(original, now);
@@ -249,12 +190,11 @@ fn reconcile_cycle(
         return cycle;
     }
 
-    let mut displayed_by_day: BTreeMap<_, _> = local_by_day
+    let displayed_by_day: BTreeMap<_, _> = local_by_day
         .into_iter()
         .map(|(day, usage)| (day, usage.total()))
         .collect();
     let mut daily_usage = Vec::new();
-    let mut replaced_days = 0;
     let usage_end = cycle.ends_at.min(now);
     let mut day_boundary = local_day(cycle.starts_at, timezone)
         .and_then(|date| day_start(date, timezone).map(|start| (date, start)));
@@ -267,16 +207,6 @@ fn reconcile_cycle(
         if slice_start >= slice_end {
             break;
         }
-        let mut status = Status::LocalLive;
-        if cycle.starts_at <= start
-            && next_start <= cycle.ends_at
-            && next_start <= today_start
-            && let Some(&official_tokens) = official_by_day.get(&date)
-        {
-            displayed_by_day.insert(date, official_tokens);
-            replaced_days += 1;
-            status = Status::Calibrated;
-        }
         let consumption = matching_start.map(|_| {
             observations.segment(
                 slice_start,
@@ -287,11 +217,12 @@ fn reconcile_cycle(
             )
         });
         daily_usage.push(CycleUsageDay {
+            reading: Default::default(),
             day: date,
             starts_at: slice_start,
             ends_at: slice_end,
             displayed_tokens: displayed_by_day.get(&date).copied().unwrap_or(0),
-            status,
+            status: Status::LocalLive,
             quota_consumed_percent: consumption
                 .as_ref()
                 .and_then(|segment| segment.consumed_percent),
@@ -312,17 +243,6 @@ fn reconcile_cycle(
             .map(|day| day.displayed_tokens)
             .fold(0, i64::saturating_add)
             == cycle.displayed_tokens;
-    if replaced_days > 0 {
-        cycle.status = if has_daily_usage
-            && daily_usage
-                .iter()
-                .all(|day| day.status == Status::Calibrated)
-        {
-            Status::Calibrated
-        } else {
-            Status::PartiallyCalibrated
-        };
-    }
     cycle.daily_usage = has_daily_usage.then_some(daily_usage);
     cycle
 }
@@ -331,14 +251,13 @@ fn cycle_events<'a>(
     cycle: &QuotaCycle,
     events: &'a [StoredUsageEvent],
 ) -> impl Iterator<Item = &'a StoredUsageEvent> + use<'a> {
-    let starts_at = cycle.starts_at;
-    let ends_at = cycle.ends_at;
-    events
-        .iter()
-        .filter(move |event| starts_at <= event.occurred_at && event.occurred_at < ends_at)
+    // 数据库读取和设备合并均按时间排序。每个周期只遍历左闭右开的事件切片。
+    let end = events.partition_point(|e| e.occurred_at < cycle.ends_at);
+    let start = events[..end].partition_point(|e| e.occurred_at < cycle.starts_at);
+    events[start..end].iter()
 }
 
-fn day_start(day: NaiveDate, timezone: &impl TimeZone) -> Option<Timestamp> {
+pub(crate) fn day_start(day: NaiveDate, timezone: &impl TimeZone) -> Option<Timestamp> {
     let midnight = day.and_time(NaiveTime::MIN);
     let at = |seconds| {
         let local = midnight + TimeDelta::seconds(seconds);
@@ -366,7 +285,10 @@ fn day_start(day: NaiveDate, timezone: &impl TimeZone) -> Option<Timestamp> {
         .map(|start| start.timestamp() as Timestamp)
 }
 
-fn next_day_start(day: NaiveDate, timezone: &impl TimeZone) -> Option<(NaiveDate, Timestamp)> {
+pub(crate) fn next_day_start(
+    day: NaiveDate,
+    timezone: &impl TimeZone,
+) -> Option<(NaiveDate, Timestamp)> {
     day.iter_days()
         .skip(1)
         .find_map(|date| day_start(date, timezone).map(|start| (date, start)))

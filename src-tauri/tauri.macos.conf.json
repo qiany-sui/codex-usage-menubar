@@ -4,7 +4,7 @@
   },
   "bundle": {
     "macOS": {
-      "bundleVersion": "15"
+      "bundleVersion": "16"
     }
   }
 }

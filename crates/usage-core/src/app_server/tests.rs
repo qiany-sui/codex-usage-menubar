@@ -59,35 +59,6 @@ fn selects_the_codex_weekly_window_and_merges_only_its_usage_readings() -> Resul
 }
 
 #[test]
-fn keeps_valid_official_days_when_other_buckets_are_invalid() -> Result<()> {
-    let days = official_days(
-        json!({
-            "summary": {},
-            "dailyUsageBuckets": [
-                {"startDate": "2024-02-29", "tokens": 42},
-                {"startDate": "2025-02-29", "tokens": 10},
-                {"startDate": "2024-2-29", "tokens": 10},
-                {"startDate": "0000-02-29", "tokens": 10},
-                {"startDate": "2024-03-01", "tokens": -1},
-                {"startDate": "2024-03-02", "tokens": "private response body"}
-            ]
-        }),
-        10.0,
-    )?;
-
-    assert!(days.had_invalid_bucket);
-    assert_eq!(days.days.len(), 1);
-    assert_eq!(
-        days.days[0].day,
-        NaiveDate::from_ymd_opt(2024, 2, 29).unwrap()
-    );
-    assert_eq!(days.days[0].tokens, 42);
-    assert_eq!(days.days[0].fetched_at, 10.0);
-    assert!(official_days(json!({"summary": {}, "dailyUsageBuckets": null}), 10.0).is_err());
-    Ok(())
-}
-
-#[test]
 fn finds_npm_native_executable_without_using_windows_command_shims() -> Result<()> {
     let temp = tempfile::tempdir()?;
     std::fs::write(temp.path().join("codex.cmd"), "")?;
@@ -116,13 +87,10 @@ fn exchanges_read_only_requests_and_drains_sparse_quota_notifications() -> Resul
         printf '%s\n' '{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":25,"windowDurationMins":10080,"resetsAt":1788753600}}}}'
         printf '%s\n' '{"method":"account/rateLimits/updated","params":false}'
         printf '%s\n' '{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":31}}}}'
-        IFS= read -r line || exit 7
-        case "$line" in *'"id":3'*'"method":"account/usage/read"'*) ;; *) exit 8 ;; esac
         printf '%s\n' '{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":null}}}'
-        printf '%s\n' '{"id":3,"result":{"summary":{},"dailyUsageBuckets":[{"startDate":"2026-08-30","tokens":400}]}}'
-        IFS= read -r line || exit 9
-        case "$line" in *'"id":4'*'"method":"account/rateLimits/read"'*) ;; *) exit 10 ;; esac
-        printf '%s\n' '{"id":4,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":47,"windowDurationMins":10080,"resetsAt":1788753600}}}}'
+        IFS= read -r line || exit 7
+        case "$line" in *'"id":3'*'"method":"account/rateLimits/read"'*) ;; *) exit 8 ;; esac
+        printf '%s\n' '{"id":3,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":47,"windowDurationMins":10080,"resetsAt":1788753600}}}}'
         while IFS= read -r line; do exit 11; done
     "#;
     let mut command = Command::new("/bin/sh");
@@ -131,8 +99,12 @@ fn exchanges_read_only_requests_and_drains_sparse_quota_notifications() -> Resul
     let mut server = AppServer::start(command, Some(home), Duration::from_secs(2), None)?;
     assert_eq!(server.codex_home(), Some(home));
     assert_eq!(server.read_quota(10.0)?.unwrap().used_percent, 25.0);
-    assert_eq!(server.read_official_days(11.0)?.days[0].tokens, 400);
-    let notifications = server.quota_notifications();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut notifications = Vec::new();
+    while notifications.len() < 2 && Instant::now() < deadline {
+        notifications.extend(server.quota_notifications());
+        thread::yield_now();
+    }
     assert_eq!(notifications.len(), 2);
     assert_eq!(notifications[0].used_percent, 31.0);
     assert_eq!(notifications[1].used_percent, 47.0);

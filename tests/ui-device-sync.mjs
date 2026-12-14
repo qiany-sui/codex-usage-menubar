@@ -2,16 +2,16 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-const script = await readFile(new URL("../ui/app.js", import.meta.url), "utf8");
+import { mountPanel } from "../ui/panel.js";
 const index = await readFile(new URL("../ui/index.html", import.meta.url), "utf8");
 const stylesheet = await readFile(new URL("../ui/style.css", import.meta.url), "utf8");
-const evaluate = Object.getPrototypeOf(async function () {}).constructor;
 
 function eventTarget(properties = {}) {
   const listeners = new Map();
   return {
     addEventListener(type, handler) { listeners.set(type, handler); },
     dispatch(type, event = {}) { return listeners.get(type)?.(event); },
+    contains() { return false; },
     querySelector() {},
     querySelectorAll() { return []; },
     ...properties,
@@ -87,7 +87,7 @@ async function mount({ preferences = {}, commands = {}, clipboard, fallbackCopy 
   const window = {
     navigator: { clipboard },
     __TAURI__: {
-      core: { invoke: async (name, payload) => { calls.push([name, payload]); return commands[name]?.(payload); } },
+      core: { invoke: async (name, payload) => { calls.push([name, payload]); return commands[name]?.(payload, events); } },
       event: { listen: async (name, handler) => { events.set(name, handler); } },
     },
   };
@@ -98,21 +98,21 @@ async function mount({ preferences = {}, commands = {}, clipboard, fallbackCopy 
     timers.set(id, { handler, delay });
     return id;
   };
-  const ui = await evaluate("window", "document", "localStorage", "setTimeout", "clearTimeout", `${script}
-    return {
-      show(fixture, page) {
-        state = fixture;
-        view = page;
-        render();
-        return panelPage.innerHTML;
-      },
-      detail(fixture, target) {
-        state = fixture;
-        selection = target;
-        showDetail();
-        return document.querySelector('#detail-content').innerHTML;
-      },
-    };`)(window, document, localStorage, schedule, (id) => timers.delete(id));
+  await mountPanel(eventTarget({ ...window, document, localStorage, setTimeout: schedule, clearTimeout: (id) => timers.delete(id) }));
+  const ui = {
+    show(fixture, page) {
+      if (modal.open) modal.close();
+      events.get("usage-snapshot")({ payload: fixture });
+      click(panel, { view: page });
+      return panelPage.innerHTML;
+    },
+    detail(fixture, target) {
+      if (modal.open) modal.close();
+      events.get("usage-snapshot")({ payload: fixture });
+      click(panel, { [target.kind]: target.key, device: target.deviceId });
+      return detailBody.innerHTML;
+    },
+  };
   return { ...ui, panel, panelPage, panelStatus, refreshButton, viewButtons, modal, document, calls,
     events, timers, detailBody, detailHeading, detailBackLabel, syncFields, styleButtons, themeButtons, syncState };
 }
@@ -123,28 +123,72 @@ const dayKey = "2026-11-25";
 const start = new Date(2026, 10, 25).getTime();
 const end = new Date(2026, 10, 25, 12).getTime();
 const usage = (inputTokens) => ({ inputTokens, cachedInputTokens: 0, outputTokens: 0 });
-function snapshot(tokens, cycleTokens = tokens) {
+function snapshot(tokens, cycleTokens = tokens, coverage = "complete", duplicateTokens = 0) {
+  const reading = { visible: tokens > 0 || coverage === "complete", coverage, duplicateTokens };
   const today = {
-    day: dayKey, displayedTokens: tokens, localUsage: usage(tokens), status: "localLive",
+    reading, day: dayKey, displayedTokens: tokens, localUsage: usage(tokens), status: "localLive",
     modelUsage: [{ model: '<img src=x onerror="alert(1)">', usage: usage(tokens) }],
   };
   const currentCycle = {
-    startsAt: start / 1000, endsAt: end / 1000, usage: usage(cycleTokens), displayedTokens: cycleTokens,
-    status: "localLive", dailyUsage: [{ day: dayKey, startsAt: start / 1000, endsAt: end / 1000, displayedTokens: cycleTokens, status: "localLive" }],
+    reading, startsAt: start / 1000, endsAt: end / 1000, usage: usage(cycleTokens), displayedTokens: cycleTokens,
+    status: "localLive", dailyUsage: [{ reading, day: dayKey, startsAt: start / 1000, endsAt: end / 1000, displayedTokens: cycleTokens, status: "localLive" }],
   };
   return { today, quota: null, recentDays: [today], currentCycle, cycleHistory: [], status: "localLive" };
 }
 function device(id, name, used, isLocal, coverage, cycleTokens = used) {
-  return { device: { id, name, platform: isLocal ? "macos" : "windows" }, isLocal, coverage,
-    updatedAt: isLocal ? null : end / 1000, snapshot: snapshot(used, cycleTokens) };
+  return { device: { id, name, platform: isLocal ? "macos" : "windows" }, isLocal,
+    updatedAt: isLocal ? null : end / 1000, snapshot: snapshot(used, cycleTokens, coverage) };
 }
-const fullCoverage = [{ fromMs: start, toMs: end }];
-const local = device("mac", "Nc 的 Mac", 100, true, fullCoverage, 83);
-const remote = device("win", '<b onclick="alert(1)">Windows</b>', 50, false, fullCoverage, 37);
+const local = device("mac", "Nc 的 Mac", 100, true, "complete", 83);
+const remote = device("win", '<b onclick="alert(1)">Windows</b>', 50, false, "complete", 37);
 const twoDevices = {
   snapshot: snapshot(150, 120), devices: [local, remote], refreshing: false,
-  observedAt: end / 1000, sync: { configured: true }, combinedAvailable: true, duplicateTokens: 0,
+  observedAt: end / 1000, sync: { configured: true }, combinedAvailable: true,
 };
+
+test("preferences cannot prevent subscribing and reading usage", async () => {
+  for (const preferences of [{}, new Proxy({}, { get() { throw Error("storage denied"); } })]) {
+    const page = await mount({ preferences, commands: {
+      legacy_interface_style() { throw Error("missing preferences"); },
+      current_usage: () => twoDevices,
+    } });
+    assert.ok(page.events.has("usage-snapshot"));
+    assert.match(page.panelPage.innerHTML, /data-copy="150"/);
+  }
+});
+
+test("an older query or pushed snapshot cannot overwrite a newer revision", async () => {
+  const page = await mount({ commands: { current_usage(_, events) {
+    events.get("usage-snapshot")({ payload: { ...twoDevices, revision: 8 } });
+    return { ...twoDevices, revision: 7, snapshot: snapshot(111) };
+  } } });
+  page.events.get("usage-snapshot")({ payload: { ...twoDevices, revision: 6, snapshot: snapshot(112) } });
+  assert.match(page.panelPage.innerHTML, /class="token-copy today-value"[^>]*data-copy="150"/);
+});
+
+test("all unknown coverage never becomes a confirmed zero total", () => {
+  const empty = { ...twoDevices, snapshot: snapshot(0, 0, "missing"), devices: [
+    device("mac", "Mac", 0, true, "missing"), device("win", "Win", 0, false, "missing"),
+  ] };
+  for (const page of ["overview", "trend", "history"]) {
+    assert.doesNotMatch(ui.show(empty, page), /data-copy="0"/);
+  }
+  assert.match(ui.show({ ...empty, snapshot: snapshot(0), devices: [device("mac", "Mac", 0, true, "complete")] }, "overview"),
+    /class="token-copy today-value"[^>]*data-copy="0"/);
+});
+
+test("quota rounding gives complementary used and remaining percentages", () => {
+  const quota = { usedPercent: 37.5, startsAt: start / 1000, resetsAt: end / 1000 + 10, fetchedAt: end / 1000 };
+  const html = ui.show({ ...twoDevices, remainingPercent: 63, snapshot: { ...twoDevices.snapshot, quota } }, "overview");
+  const remaining = Number(html.match(/class="amount">(\d+)/)[1]);
+  const used = Number(html.match(/已使用 (\d+)%/)[1]);
+  assert.equal(remaining + used, 100);
+});
+
+test("unreadable synchronization settings remain visible in local mode", () => {
+  const html = ui.show({ ...twoDevices, sync: { configured: false, error: "无法读取设备同步设置" } }, "overview");
+  assert.match(html, /无法读取设备同步设置/);
+});
 
 test("single-column grids can shrink around long model names", () => {
   const shrinkableGrids = [...stylesheet.matchAll(/([^{}]+)\{[^{}]*grid-template-columns:\s*minmax\(0, 1fr\);/g)]
@@ -187,9 +231,9 @@ test("combined and device totals share the overview and all untrusted text is es
 });
 
 test("missing or partial coverage does not display zero while fully covered zero is visible", () => {
-  const missing = device("missing", "未同步机器", 0, false, []);
-  const partial = device("partial", "同步中机器", 0, false, [{ fromMs: start + 1000, toMs: end }]);
-  const idle = device("idle", "空闲机器", 0, false, fullCoverage);
+  const missing = device("missing", "未同步机器", 0, false, "missing");
+  const partial = device("partial", "同步中机器", 0, false, "partial");
+  const idle = device("idle", "空闲机器", 0, false, "complete");
   const html = ui.show({ ...twoDevices, devices: [missing, partial, idle] }, "overview");
   const row = (id) => html.match(new RegExp(`data-device="${id}"[^>]*>[\\s\\S]*?<div class="device-reading">([\\s\\S]*?)</div>`))?.[1] ?? "";
   assert.match(row("missing"), /未收到/);
@@ -232,7 +276,7 @@ test("conflict hides aggregate values while date and cycle device details remain
 });
 
 test("duplicate records are identified and disabled mode labels local stats", () => {
-  assert.match(ui.show({ ...twoDevices, duplicateTokens: 36 }, "overview"), /重复记录已去重[\s\S]*36 Token/);
+  assert.match(ui.show({ ...twoDevices, snapshot:snapshot(150,120,"complete",36) }, "overview"), /重复记录已去重[\s\S]*36 Token/);
   const html = ui.show({ ...twoDevices, snapshot: local.snapshot, devices: [], sync: { configured: false }, combinedAvailable: false }, "overview");
   assert.match(html, /本机今日 Token/);
   assert.doesNotMatch(html, /今日已记录合计|合计暂不可用|Windows/);
@@ -261,7 +305,7 @@ test("both quota styles mark remaining time and skip malformed windows", async (
     const s = snapshot(150);
     s.quota = { startsAt: now - 86400, resetsAt: now + 3 * 86400, fetchedAt: now, usedPercent: 24 };
     const page = await mount({ preferences: { interfaceStyle } });
-    const fixture = { ...twoDevices, snapshot: s };
+    const fixture = { ...twoDevices, snapshot: s, remainingPercent: 76 };
     assert.match(page.show(fixture, "overview"), /data-pace="75\.0"[\s\S]*时间剩余 75%[\s\S]*剩余日均可用 25%/);
     s.quota.resetsAt = now + 600;
     assert.match(page.show(fixture, "overview"), /重置前可用 76%/);
@@ -283,7 +327,7 @@ test("weekly pace badges and SVG arc use the same remaining-time reference", asy
   const s = snapshot(150);
   s.quota = { startsAt: now - 86400, resetsAt: now + 86400, fetchedAt: now, usedPercent: 28 };
   const page = await mount({ preferences: { interfaceStyle: "orbit" } });
-  const fixture = { ...twoDevices, snapshot: s };
+  const fixture = { ...twoDevices, snapshot: s, remainingPercent:72 };
   const markup = page.show(fixture, "overview");
   assert.match(markup, /节奏宽裕 \+22%/);
   assert.match(markup, /<svg class="quota-arc" viewBox="0 0 108 100"/);
@@ -292,12 +336,16 @@ test("weekly pace badges and SVG arc use the same remaining-time reference", asy
   assert.ok(marker);
   assert.ok(Math.abs(Number(marker[1]) - 54) < 0.05 && Math.abs(Number(marker[2]) - 11) < 0.05);
   s.quota.usedPercent = 34.6;
+  fixture.remainingPercent = 65;
   assert.match(page.show(fixture, "overview"), /节奏宽裕 \+15%/);
   s.quota.usedPercent = 50;
+  fixture.remainingPercent = 50;
   assert.match(page.show(fixture, "overview"), /节奏均衡/);
   s.quota.usedPercent = 61.8;
+  fixture.remainingPercent = 38;
   assert.match(page.show(fixture, "overview"), /消耗偏快 -12%/);
   s.quota.usedPercent = 94;
+  fixture.remainingPercent = 6;
   assert.match(page.show(fixture, "overview"), /class="pace-badge warning">消耗偏快 -44%/);
   const original = await mount();
   assert.match(original.show(fixture, "overview"), /class="quota-track"[\s\S]*?class="quota-fill" data-progress="6"/);
@@ -310,13 +358,15 @@ test("a low quota stays green when pace is comfortable close to reset", async ()
   s.quota = { startsAt: resetsAt - 7 * 86400, resetsAt, fetchedAt: now, usedPercent: 94 };
   for (const interfaceStyle of ["aurora", "orbit"]) {
     const page = await mount({ preferences: { interfaceStyle } });
-    const fixture = { ...twoDevices, snapshot: s };
+    const fixture = { ...twoDevices, snapshot: s, remainingPercent:6 };
     const badge = () => page.show(fixture, "overview").match(/<span class="pace-badge[^"]*">[^<]+<\/span>/)?.[0];
     const low = () => page.document.documentElement.classList.contains("low");
     s.quota.usedPercent = 94;
+    fixture.remainingPercent = 6;
     assert.equal(badge(), '<span class="pace-badge ahead">节奏宽裕 +5%</span>');
     assert.equal(low(), false);
     s.quota.usedPercent = 95;
+    fixture.remainingPercent = 5;
     assert.equal(badge(), '<span class="pace-badge">节奏均衡</span>');
     assert.equal(low(), false);
   }
@@ -337,6 +387,7 @@ test("low quota is flagged for tight pace, long waits, and missing pace", async 
   ];
   for (const [usedPercent, secondsLeft, duration, expected] of cases) {
     const resetsAt = now + secondsLeft;
+    fixture.remainingPercent = 100 - usedPercent;
     snapshotWithQuota.quota = { usedPercent, resetsAt, fetchedAt: now };
     if (duration != null) snapshotWithQuota.quota.startsAt = resetsAt - duration;
     page.show(fixture, "overview");
@@ -560,14 +611,13 @@ test("startup restores the saved theme and falls back to system for unknown valu
   }
 });
 
-test("settings keep the sync form when its status badge is absent", async () => {
+test("settings report the enabled status alongside the form", async () => {
   const page = await mount({ commands: {
     sync_settings: () => ({ deviceName: "My Mac", serverUrl: "https://example.test", enabled: true, tokenConfigured: true }),
   } });
-  const query = page.detailBody.querySelector;
-  page.detailBody.querySelector = (selector) => selector === "#settings-sync-state" ? null : query(selector);
   await click(page.panel, { action: "settings" });
   await new Promise(setImmediate);
+  assert.equal(page.syncState.textContent, "已启用");
   assert.match(page.syncFields.innerHTML, /<form id="sync-form"[\s\S]*value="My Mac"/);
   assert.doesNotMatch(page.syncFields.innerHTML, /重试/);
   assert.equal(page.modal.open, true);
@@ -581,8 +631,9 @@ test("connection errors stay in settings and keep the current draft", async () =
   await click(page.panel, { action: "settings" });
   await new Promise(setImmediate);
   const fieldset = { disabled: false };
-  const feedback = { textContent: "" };
+  const feedback = { textContent: "", classList: { add() {}, remove() {}, toggle() {} } };
   const form = {
+    reportValidity: () => true,
     elements: { deviceName: { value: "Nc 的 Mac" }, serverUrl: { value: "https://sync.example.test" }, token: { value: "dummy-token" } },
     querySelector: (selector) => ({ fieldset, ".setting-feedback": feedback }[selector]),
   };
@@ -693,4 +744,31 @@ test("quit requires confirmation and disarms after three seconds or leaving the 
   await click(page.panel, { action: "exit" });
   await click(page.panel, { action: "exit" });
   assert.equal(page.calls.filter(([name]) => name === "exit_usage").length, 1);
+});
+
+test("a background update restores keyboard focus to the same date", async () => {
+  const page = await mount();
+  page.show(twoDevices, "trend");
+  const open = { dataset: { day: dayKey }, className: "day-open", isConnected: false };
+  let focused;
+  const next = { ...open, focus() { focused = this; } };
+  page.document.activeElement = open;
+  page.panelPage.contains = (item) => item === open;
+  page.panelPage.querySelectorAll = (selector) => selector.includes("button") ? [
+    { ...next, dataset: { day: "2026-11-24" } }, next,
+  ] : [];
+  page.events.get("usage-snapshot")({ payload: { ...twoDevices, snapshot: snapshot(180) } });
+  assert.equal(focused, next);
+});
+
+test("duplicate devices do not show misleading shares and unknown days have no average", async () => {
+  const page = await mount();
+  const overlap = { ...twoDevices, snapshot: snapshot(110,110,"complete",40) };
+  assert.doesNotMatch(page.show(overlap, "overview"), /占已记录合计|device-progress/);
+  assert.doesNotMatch(page.detail(overlap, { kind: "day", key: dayKey }), /占已记录合计|device-progress/);
+  const history = snapshot(110);
+  history.recentDays.unshift({ ...snapshot(0,0,"missing").today, day: "2026-11-24" });
+  const trend = page.show({ ...twoDevices, snapshot: history }, "trend");
+  assert.match(trend, /日均 Token<\/small><strong>—<\/strong>/);
+  assert.doesNotMatch(trend, /data-copy="0"/);
 });

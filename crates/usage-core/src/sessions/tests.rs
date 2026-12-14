@@ -47,7 +47,9 @@ fn cursor_can_resume_after_restart_and_replayed_archive_is_deduplicated() -> Res
     {
         let mut store = Store::open(&database)?;
         assert_eq!(
-            SessionIndexer::default().index(root.path(), 0.0, &Utc, &mut store, &quitting)?,
+            SessionIndexer::default()
+                .index(root.path(), 0.0, &Utc, &mut store, &quitting)?
+                .inserted,
             1
         );
     }
@@ -58,7 +60,9 @@ fn cursor_can_resume_after_restart_and_replayed_archive_is_deduplicated() -> Res
     fs::copy(&path, archived.join("replayed.jsonl"))?;
     let mut store = Store::open(&database)?;
     assert_eq!(
-        SessionIndexer::default().index(root.path(), 0.0, &Utc, &mut store, &quitting)?,
+        SessionIndexer::default()
+            .index(root.path(), 0.0, &Utc, &mut store, &quitting)?
+            .inserted,
         1
     );
     let events = store.events(0.0, 2_000_000_000.0)?;
@@ -72,5 +76,68 @@ fn cursor_can_resume_after_restart_and_replayed_archive_is_deduplicated() -> Res
             .iter()
             .all(|event| event.model.as_deref() == Some("gpt-6.2-sol"))
     );
+    Ok(())
+}
+
+#[test]
+fn absent_roots_are_different_from_a_scanned_empty_directory() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut db = Store::open(Path::new(":memory:"))?;
+    let mut index = SessionIndexer::default();
+    let cancel = AtomicBool::new(false);
+    assert_eq!(
+        index.index(root.path(), 0.0, &Utc, &mut db, &cancel)?.state,
+        ScanState::Unavailable
+    );
+    std::fs::create_dir(root.path().join("sessions"))?;
+    assert_eq!(
+        index.index(root.path(), 0.0, &Utc, &mut db, &cancel)?.state,
+        ScanState::Complete
+    );
+    Ok(())
+}
+
+#[test]
+fn growing_or_removed_source_is_retried_without_committing_a_cursor() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("log.jsonl");
+    let first = SESSION.split_inclusive(|&b| b == b'\n').next().unwrap();
+    fs::write(&path, first)?;
+    let mut db = Store::open(Path::new(":memory:"))?;
+    let mut index = SessionIndexer::default();
+    let cancel = AtomicBool::new(false);
+    let opened = open_session(&path)?.unwrap();
+    OpenOptions::new()
+        .append(true)
+        .open(&path)?
+        .write_all(SESSION)?;
+    assert_eq!(
+        index
+            .scan_opened(&path, opened, &Utc, &mut db, &cancel)?
+            .state,
+        ScanState::Retry
+    );
+    let hash = Sha256::digest(swift_path(&path).as_bytes());
+    assert!(db.cursor(&hash)?.is_none());
+    assert!(db.events(0., 2_000_000_000.)?.is_empty());
+    assert_eq!(
+        index.index_file(&path, &Utc, &mut db, &cancel)?.state,
+        ScanState::Complete
+    );
+    assert_eq!(db.events(0., 2_000_000_000.)?.len(), 2);
+    let missing = root.path().join("gone.jsonl");
+    assert_eq!(
+        index.index_file(&missing, &Utc, &mut db, &cancel)?.state,
+        ScanState::Retry
+    );
+    Ok(())
+}
+
+#[test]
+fn large_line_skip_requires_a_complete_boundary() -> Result<()> {
+    let cancel = AtomicBool::new(false);
+    let mut reader = BufReader::with_capacity(3, &b"abcdefg\ntail"[..]);
+    assert_eq!(skip_to_boundary(&mut reader, &cancel)?, Some(8));
+    assert_eq!(skip_to_boundary(&mut reader, &cancel)?, None);
     Ok(())
 }

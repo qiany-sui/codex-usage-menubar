@@ -1,11 +1,9 @@
-use crate::model::{
-    FileCursor, QuotaSnapshot, StoredUsageEvent, Timestamp, TokenBreakdown, local_day, unix_seconds,
-};
-use crate::store::Store;
+use crate::model::{FileCursor, StoredUsageEvent, Timestamp, local_day, unix_seconds};
+use crate::store::{SessionCheckpoint, Store};
 use anyhow::{Context, Result};
-use chrono::{DateTime, TimeZone};
-use serde::Deserialize;
-use serde_json::value::RawValue;
+use chrono::TimeZone;
+mod record;
+use record::{Delta, Entry, parse};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -19,23 +17,48 @@ pub const SESSION_DIRECTORIES: [&str; 2] = ["sessions", "archived_sessions"];
 
 #[derive(Default)]
 pub struct SessionIndexer {
-    indexed: HashMap<PathBuf, FileSnapshot>,
+    indexed: HashMap<PathBuf, (FileSnapshot, ScanState)>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ScanState {
+    #[default]
+    Complete,
+    Partial,
+    Retry,
+    Unavailable,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ScanOutcome {
+    pub inserted: usize,
+    pub state: ScanState,
+}
+
+impl ScanOutcome {
+    fn retry() -> Self {
+        Self {
+            state: ScanState::Retry,
+            inserted: 0,
+        }
+    }
 }
 
 impl SessionIndexer {
-    pub fn index(
+    pub(crate) fn index(
         &mut self,
         home: &Path,
         cutoff: Timestamp,
         timezone: &impl TimeZone,
         store: &mut Store,
         quitting: &AtomicBool,
-    ) -> Result<usize> {
+    ) -> Result<ScanOutcome> {
         let mut files = Vec::new();
+        let mut root_found = false;
         for directory in SESSION_DIRECTORIES {
             let root = home.join(directory);
             match fs::symlink_metadata(&root) {
-                Ok(metadata) if metadata.is_dir() && !is_link(&metadata) => {}
+                Ok(metadata) if metadata.is_dir() && !is_link(&metadata) => root_found = true,
                 Ok(_) => continue,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
@@ -66,12 +89,52 @@ impl SessionIndexer {
         files.sort_unstable();
         let present: HashSet<_> = files.iter().collect();
         self.indexed.retain(|path, _| present.contains(path));
-        let mut inserted = 0;
+        let mut scan = ScanOutcome {
+            state: if root_found {
+                ScanState::Complete
+            } else {
+                ScanState::Unavailable
+            },
+            ..ScanOutcome::default()
+        };
         for path in files {
             anyhow::ensure!(!quitting.load(Ordering::Acquire), "session scan cancelled");
-            inserted += self.index_file(&path, timezone, store, quitting)?;
+            let file = self.index_file(&path, timezone, store, quitting)?;
+            scan.inserted += file.inserted;
+            scan.state = scan.state.max(file.state);
         }
-        Ok(inserted)
+        Ok(scan)
+    }
+
+    pub(crate) fn update_known(
+        &mut self,
+        home: &Path,
+        paths: &[PathBuf],
+        store: &mut Store,
+        quitting: &AtomicBool,
+    ) -> Result<bool> {
+        for path in paths {
+            // 只接受本次目录遍历中见过的文件。父目录也可能在两次通知之间变成链接。
+            if !self.indexed.contains_key(path)
+                || !path.starts_with(home)
+                || path
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|p| *p != home)
+                    .any(|dir| !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !is_link(&m)))
+            {
+                return Ok(false);
+            }
+            anyhow::ensure!(!quitting.load(Ordering::Acquire), "session scan cancelled");
+            match self.index_file(path, &chrono::Local, store, quitting) {
+                Ok(scan) if scan.state == ScanState::Complete => {}
+                Err(error) if error.downcast_ref::<rusqlite::Error>().is_some() => {
+                    return Err(error);
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     fn index_file(
@@ -80,52 +143,37 @@ impl SessionIndexer {
         timezone: &impl TimeZone,
         store: &mut Store,
         quitting: &AtomicBool,
-    ) -> Result<usize> {
-        let before = match fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.is_file() && !is_link(&metadata) => metadata,
-            Ok(_) => return Ok(0),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(error) => return Err(error.into()),
+    ) -> Result<ScanOutcome> {
+        let Some(opened) = open_session(path)? else {
+            return Ok(ScanOutcome::retry());
         };
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
+        self.scan_opened(path, opened, timezone, store, quitting)
+    }
+
+    fn scan_opened(
+        &mut self,
+        path: &Path,
+        source: (File, FileSnapshot),
+        timezone: &impl TimeZone,
+        store: &mut Store,
+        quitting: &AtomicBool,
+    ) -> Result<ScanOutcome> {
+        let (mut file, opened) = source;
+        if let Some((snapshot, state)) = self.indexed.get(path)
+            && snapshot == &opened
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        let mut file = match options.open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(error) => return Err(error.into()),
-        };
-        let opened = FileSnapshot::new(&file)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if (before.dev() as i64, before.ino() as i64) != (opened.device_id, opened.inode) {
-                return Ok(0);
-            }
-        }
-        #[cfg(windows)]
-        let _ = before;
-        if self.indexed.get(path) == Some(&opened) {
-            return Ok(0);
+            return Ok(ScanOutcome {
+                state: *state,
+                ..ScanOutcome::default()
+            });
         }
 
         let path_hash = Sha256::digest(swift_path(path).as_bytes()).to_vec();
         let previous = store.cursor(&path_hash)?;
+        let checkpoint = store.session_checkpoint(&path_hash)?;
         let same_file = previous
             .as_ref()
             .filter(|cursor| cursor.device_id == opened.device_id && cursor.inode == opened.inode);
-        let resume =
-            same_file.filter(|cursor| (0..=opened.size).contains(&cursor.committed_offset));
         let mut cursor = FileCursor {
             path_hash,
             device_id: opened.device_id,
@@ -134,32 +182,72 @@ impl SessionIndexer {
             previous_total: None,
             model: None,
         };
-        // 如果读取中途文件被改写，下次从头重读，签名仍对旧事件去重。
-        if same_file.is_some_and(|old| old.committed_offset > 0) {
-            store.save_cursor(&cursor)?;
+        // 原 v3 游标沿用已提交位置，只为这个位置补上检查点。
+        let mut invalid = false;
+        let mut rewritten = previous.is_some() && same_file.is_none();
+        let stamp = [
+            opened.changed.0.to_be_bytes(),
+            opened.changed.1.to_be_bytes(),
+        ]
+        .concat();
+        if let Some(old) = same_file.filter(|old| old.committed_offset <= opened.size) {
+            if let Some(check) = &checkpoint.filter(|check| old.committed_offset == check.offset) {
+                // 等长改写可能仅改变文件中部。即使首尾相同，元数据变化仍须从头重读。
+                if (old.committed_offset == opened.size && check.stamp != stamp)
+                    || fingerprint(&mut file, old.committed_offset)? != check.digest
+                {
+                    rewritten = true;
+                } else {
+                    invalid = check.invalid;
+                    if old.committed_offset == opened.size {
+                        if FileSnapshot::new(&file)? != opened {
+                            return Ok(ScanOutcome::retry());
+                        }
+                        let state = if invalid {
+                            ScanState::Partial
+                        } else {
+                            ScanState::Complete
+                        };
+                        self.indexed.insert(path.to_owned(), (opened, state));
+                        return Ok(ScanOutcome {
+                            state,
+                            ..ScanOutcome::default()
+                        });
+                    }
+                }
+            }
+            if !rewritten {
+                cursor = old.clone();
+            }
+        } else if same_file.is_some() {
+            rewritten = true;
         }
-        if let Some(previous) = resume {
-            cursor.committed_offset = previous.committed_offset;
-            cursor.previous_total = previous.previous_total;
-            cursor.model.clone_from(&previous.model);
-        }
-
         file.seek(SeekFrom::Start(cursor.committed_offset as u64))?;
         let expected = (opened.size - cursor.committed_offset) as u64;
         let mut reader = BufReader::new((&mut file).take(expected));
-        let mut read_bytes = 0;
         let mut line = Vec::new();
         let mut events = Vec::new();
+        let mut estimated = HashSet::new();
         let mut quotas = Vec::new();
+        let mut tail = false;
         loop {
             anyhow::ensure!(!quitting.load(Ordering::Acquire), "session scan cancelled");
             line.clear();
-            let count = reader.read_until(b'\n', &mut line)?;
+            // 限制单条 JSON 的缓冲区。超大行跳到下个边界，不把正文写入数据库。
+            const MAX_LINE: u64 = 16 * 1024 * 1024;
+            let count = (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line)?;
             if count == 0 {
                 break;
             }
-            read_bytes += count as u64;
             if line.last() != Some(&b'\n') {
+                if count as u64 == MAX_LINE
+                    && let Some(rest) = skip_to_boundary(&mut reader, quitting)?
+                {
+                    cursor.committed_offset += (count + rest) as i64;
+                    invalid |= line.windows(13).take(4096).any(|w| w == b"\"token_count\"");
+                    continue;
+                }
+                tail = true;
                 break;
             }
             cursor.committed_offset += count as i64;
@@ -169,29 +257,140 @@ impl SessionIndexer {
                     if let Some(quota) = record.quota.clone() {
                         quotas.push(quota);
                     }
-                    if let Some(usage) = record.ingest(&mut cursor.previous_total) {
-                        let day = local_day(record.occurred_at, timezone)
-                            .context("invalid local date")?;
-                        events.push(StoredUsageEvent {
-                            signature: record.signature(),
-                            occurred_at: record.occurred_at,
-                            local_day: day,
-                            usage,
-                            model: cursor.model.clone(),
-                        });
+                    let isolated_total = record.last.is_none() && cursor.previous_total.is_none();
+                    match record.ingest(&mut cursor.previous_total) {
+                        Delta::Skip => (),
+                        Delta::Invalid => invalid = true,
+                        Delta::Usage(usage) => {
+                            let day = local_day(record.occurred_at, timezone)
+                                .context("invalid local date")?;
+                            let signature = record.signature();
+                            if isolated_total {
+                                estimated.insert(signature.clone());
+                            }
+                            events.push(StoredUsageEvent {
+                                signature,
+                                occurred_at: record.occurred_at,
+                                local_day: day,
+                                usage,
+                                model: cursor.model.clone(),
+                            });
+                        }
                     }
                 }
+                Some(Entry::InvalidToken) => invalid = true,
                 None => {}
             }
         }
 
-        if read_bytes != expected || FileSnapshot::new(&file)? != opened {
-            return Ok(0);
+        let digest = fingerprint(&mut file, cursor.committed_offset)?;
+        if FileSnapshot::new(&file)? != opened
+            || open_session(path)?.is_none_or(|(_, current)| current != opened)
+            || (rewritten && (tail || invalid || cursor.committed_offset == 0))
+        {
+            return Ok(ScanOutcome::retry());
         }
-        let inserted = store.ingest(&events, &quotas, &cursor)?;
-        self.indexed.insert(path.to_path_buf(), opened);
-        Ok(inserted)
+        let checkpoint = SessionCheckpoint {
+            offset: cursor.committed_offset,
+            digest,
+            invalid,
+            stamp,
+        };
+        let (inserted, conflict) = store.ingest_session(
+            &events,
+            &estimated,
+            &quotas,
+            &cursor,
+            &checkpoint,
+            rewritten,
+        )?;
+        let state = if tail {
+            ScanState::Retry
+        } else if invalid || conflict {
+            ScanState::Partial
+        } else {
+            ScanState::Complete
+        };
+        self.indexed.insert(path.to_owned(), (opened, state));
+        Ok(ScanOutcome { inserted, state })
     }
+}
+
+fn open_session(path: &Path) -> Result<Option<(File, FileSnapshot)>> {
+    let before = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !is_link(&metadata) => metadata,
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let opened = FileSnapshot::new(&file)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (before.dev() as i64, before.ino() as i64) != (opened.device_id, opened.inode) {
+            return Ok(None);
+        }
+    }
+    #[cfg(windows)]
+    let _ = before;
+    Ok(Some((file, opened)))
+}
+
+// 超长行只查找换行边界，不分配与正文大小成比例的内存，也不提交未完成的行。
+fn skip_to_boundary(reader: &mut impl BufRead, quitting: &AtomicBool) -> Result<Option<usize>> {
+    let mut bytes = 0;
+    loop {
+        anyhow::ensure!(!quitting.load(Ordering::Acquire), "session scan cancelled");
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok(None);
+        }
+        if let Some(last) = buffer.iter().position(|&b| b == b'\n') {
+            reader.consume(last + 1);
+            return Ok(Some(bytes + last + 1));
+        }
+        let n = buffer.len();
+        reader.consume(n);
+        bytes += n;
+    }
+}
+
+// 校验已提交前缀首尾，追加时最多读取 8 KiB，摘要不保留日志正文。
+fn fingerprint(file: &mut File, offset: i64) -> Result<Vec<u8>> {
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 4096];
+    for start in [0, (offset - 4096).max(4096)] {
+        if start >= offset {
+            break;
+        }
+        file.seek(SeekFrom::Start(start as u64))?;
+        let part = &mut buffer[..(offset - start).min(4096) as usize];
+        file.read_exact(part)?;
+        digest.update(part);
+    }
+    Ok(digest.finalize().to_vec())
 }
 
 fn is_link(metadata: &Metadata) -> bool {
@@ -288,226 +487,6 @@ fn windows_identity(file: &File) -> Result<(i64, i64, (i64, i64))> {
         inode as i64,
         (basic.ChangeTime, 0),
     ))
-}
-
-#[derive(Deserialize)]
-struct Envelope<'a> {
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    timestamp: Option<&'a RawValue>,
-    #[serde(borrow)]
-    payload: Option<&'a RawValue>,
-}
-
-#[derive(Deserialize)]
-struct PayloadType {
-    #[serde(rename = "type")]
-    kind: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct TokenPayload<'a> {
-    info: Option<TokenInfo>,
-    #[serde(borrow)]
-    rate_limits: Option<&'a RawValue>,
-}
-
-#[derive(Deserialize)]
-struct TokenInfo {
-    last_token_usage: Option<TokenCount>,
-    total_token_usage: Option<TokenCount>,
-}
-
-#[derive(Deserialize)]
-struct TokenCount {
-    input_tokens: i64,
-    cached_input_tokens: i64,
-    output_tokens: i64,
-    reasoning_output_tokens: Option<i64>,
-}
-
-impl TokenCount {
-    fn validated(&self) -> Option<TokenBreakdown> {
-        let usage = TokenBreakdown {
-            input_tokens: self.input_tokens,
-            cached_input_tokens: self.cached_input_tokens,
-            output_tokens: self.output_tokens,
-        };
-        (usage.is_valid() && self.reasoning_output_tokens.unwrap_or(0) >= 0).then_some(usage)
-    }
-}
-
-#[derive(Deserialize)]
-struct LogQuota {
-    limit_id: Option<String>,
-    primary: Option<LogWindow>,
-    secondary: Option<LogWindow>,
-}
-
-#[derive(Deserialize)]
-struct LogWindow {
-    used_percent: f64,
-    window_minutes: i64,
-    resets_at: i64,
-}
-
-impl LogQuota {
-    fn snapshot(self, time: Timestamp) -> Option<QuotaSnapshot> {
-        let window = [self.primary, self.secondary]
-            .into_iter()
-            .flatten()
-            .filter(|window| {
-                window.used_percent >= 0.0 && (9000..=11000).contains(&window.window_minutes)
-            })
-            .min_by_key(|window| ((window.window_minutes - 10080).abs(), window.resets_at))?;
-        let resets_at = window.resets_at as Timestamp;
-        let starts_at = resets_at - (window.window_minutes * 60) as Timestamp;
-        if starts_at - time > 60.0 || time > resets_at {
-            return None;
-        }
-        Some(QuotaSnapshot {
-            limit_id: self.limit_id.unwrap_or_else(|| "codex".to_string()),
-            used_percent: window.used_percent,
-            window_duration_minutes: window.window_minutes,
-            starts_at,
-            resets_at,
-            fetched_at: time,
-        })
-    }
-}
-
-enum Entry {
-    Model(Option<String>),
-    Token(TokenRecord),
-}
-
-fn parse(line: &[u8]) -> Option<Entry> {
-    let envelope: Envelope<'_> = serde_json::from_slice(line).ok()?;
-    let payload = envelope.payload.map_or("null", RawValue::get);
-    let routing: Option<PayloadType> = serde_json::from_str(payload).ok()?;
-    match (
-        envelope.kind.as_deref()?,
-        routing.as_ref().and_then(|route| route.kind.as_deref()),
-    ) {
-        ("turn_context", _) => {
-            #[derive(Deserialize)]
-            struct Context {
-                model: Option<String>,
-            }
-            let model = serde_json::from_str::<Context>(payload)
-                .ok()
-                .and_then(|value| value.model)
-                .filter(|model| {
-                    (1..=128).contains(&model.len())
-                        && model
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || b"._:/-".contains(&byte))
-                });
-            Some(Entry::Model(model))
-        }
-        (
-            "event_msg",
-            Some(
-                "task_started" | "task_complete" | "turn_started" | "turn_completed"
-                | "turn_aborted",
-            ),
-        ) => Some(Entry::Model(None)),
-        ("event_msg", Some("token_count")) => {
-            let timestamp: &str = serde_json::from_str(envelope.timestamp?.get()).ok()?;
-            let datetime = DateTime::parse_from_rfc3339(timestamp).ok()?;
-            // ISO8601DateFormatter 保留到毫秒，去重签名必须沿用同一精度。
-            let occurred_at = datetime.timestamp_millis() as Timestamp / 1000.0;
-            let payload: TokenPayload<'_> = serde_json::from_str(payload).ok()?;
-            let (last, total) = match payload.info {
-                Some(info) => (
-                    match info.last_token_usage {
-                        Some(value) => Some(value.validated()?),
-                        None => None,
-                    },
-                    match info.total_token_usage {
-                        Some(value) => Some(value.validated()?),
-                        None => None,
-                    },
-                ),
-                None => (None, None),
-            };
-            let quota = payload
-                .rate_limits
-                .and_then(|value| serde_json::from_str::<LogQuota>(value.get()).ok())
-                .and_then(|value| value.snapshot(occurred_at));
-            Some(Entry::Token(TokenRecord {
-                occurred_at,
-                last,
-                total,
-                quota,
-            }))
-        }
-        _ => None,
-    }
-}
-
-struct TokenRecord {
-    occurred_at: Timestamp,
-    last: Option<TokenBreakdown>,
-    total: Option<TokenBreakdown>,
-    quota: Option<QuotaSnapshot>,
-}
-
-impl TokenRecord {
-    fn ingest(&self, previous: &mut Option<TokenBreakdown>) -> Option<TokenBreakdown> {
-        let difference = match (self.total, *previous) {
-            (Some(total), Some(prior)) => {
-                if total == prior {
-                    return None;
-                }
-                if total.input_tokens < prior.input_tokens
-                    || total.cached_input_tokens < prior.cached_input_tokens
-                    || total.output_tokens < prior.output_tokens
-                {
-                    Some(total)
-                } else {
-                    let delta = TokenBreakdown {
-                        input_tokens: total.input_tokens - prior.input_tokens,
-                        cached_input_tokens: total.cached_input_tokens - prior.cached_input_tokens,
-                        output_tokens: total.output_tokens - prior.output_tokens,
-                    };
-                    if !delta.is_valid() {
-                        return None;
-                    }
-                    Some(delta)
-                }
-            }
-            (total, _) => total,
-        };
-        let usage = self.last.or(difference)?;
-        *previous = self.total.or(*previous);
-        Some(usage)
-    }
-
-    fn signature(&self) -> Vec<u8> {
-        fn stable(usage: Option<TokenBreakdown>) -> String {
-            match usage {
-                None => "none".to_string(),
-                Some(value) => format!(
-                    "{},{},{}",
-                    value.input_tokens, value.cached_input_tokens, value.output_tokens
-                ),
-            }
-        }
-        let variant = match (self.last, self.total) {
-            (Some(_), Some(_)) => "last+total",
-            (Some(_), None) => "last",
-            (None, Some(_)) => "total",
-            (None, None) => "none",
-        };
-        let milliseconds = (self.occurred_at * 1000.0).round() as i64;
-        Sha256::digest(format!(
-            "timestampMs={milliseconds}|schema={variant}|last={}|total={}",
-            stable(self.last),
-            stable(self.total),
-        ))
-        .to_vec()
-    }
 }
 
 #[cfg(test)]

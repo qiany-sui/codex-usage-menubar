@@ -1,13 +1,17 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::AtomicBool};
 use std::time::{Duration, Instant};
+mod worker;
 use std::{fs, io::ErrorKind};
 use usage_core::model::UsageSnapshot;
 use usage_core::sync::{
-    Coverage, DeviceUsage, LocalUsageData, SyncConfig, SyncDevice, SyncEngine, SyncPlatform,
-    UsagePresentation, probe_sync_connection,
+    LocalUsageData, RemoteSnapshot, SyncConfig, SyncDevice, SyncPlatform, UsagePresentation,
+    probe_sync_connection,
 };
 use uuid::Uuid;
+pub(crate) use worker::SyncUpdate;
+use worker::SyncWorker;
 
 #[cfg(test)]
 mod tests;
@@ -23,23 +27,32 @@ const SYNC_INTERVAL: Duration = Duration::from_secs(60);
 
 pub(super) struct DeviceSync {
     path: PathBuf,
-    cache: PathBuf,
     settings: Result<SyncSettings, &'static str>,
-    credentials: NativeCredentials,
-    engine: Option<SyncEngine>,
+    worker: SyncWorker,
+    remote: Option<RemoteSnapshot>,
+    syncing: bool,
     open_error: Option<&'static str>,
     last_attempt: Option<Instant>,
 }
 
 impl DeviceSync {
-    pub(super) fn load(root: &Path) -> Self {
+    pub(super) fn load(
+        root: &Path,
+        quitting: Arc<AtomicBool>,
+        publish: impl Fn(Box<SyncUpdate>) + Send + 'static,
+    ) -> Self {
         let path = root.join(SETTINGS_FILE);
         Self {
             settings: SyncSettings::load(&path),
             path,
-            cache: root.join("device-sync"),
-            credentials: NativeCredentials,
-            engine: None,
+            worker: SyncWorker::spawn(
+                root.join("device-sync"),
+                quitting,
+                NativeCredentials,
+                publish,
+            ),
+            remote: None,
+            syncing: false,
             open_error: None,
             last_attempt: None,
         }
@@ -61,89 +74,88 @@ impl DeviceSync {
     ) -> Result<SyncSettingsView, &'static str> {
         self.settings()?;
         let settings = self.settings.as_mut().map_err(|error| *error)?;
-        settings.save(&self.path, &mut self.credentials, input)?;
-        self.engine = None;
+        settings.save(&self.path, &mut NativeCredentials, input)?;
+        let view = settings.view();
+        self.invalidate();
+        Ok(view)
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.worker.invalidate();
+        self.syncing = false;
+        self.remote = None;
         self.open_error = None;
         self.last_attempt = None;
-        Ok(settings.view())
     }
 
     pub(super) fn enabled(&self) -> bool {
         matches!(&self.settings, Ok(settings) if settings.enabled)
     }
 
-    pub(super) fn due(&self, manual: bool) -> bool {
+    pub(super) fn syncing(&self) -> bool {
+        self.syncing
+    }
+
+    fn due(&self, manual: bool) -> bool {
         self.enabled()
+            && !self.syncing
             && (manual
                 || self
                     .last_attempt
                     .is_none_or(|time| time.elapsed() >= SYNC_INTERVAL))
     }
 
-    pub(super) fn start(&mut self) {
-        self.last_attempt = Some(Instant::now());
-        if self.engine.is_some() {
+    pub(super) fn start(&mut self, local: &LocalUsageData, manual: bool) {
+        if !self.due(manual) {
             return;
         }
-        let opened = self
-            .settings
-            .as_ref()
-            .map_err(|error| *error)
-            .and_then(|settings| {
-                let config = settings.config()?;
-                let token = settings.read_token(&self.credentials)?;
-                SyncEngine::open(&self.cache, config, token)
-                    .map_err(|_| "无法打开设备同步缓存，请检查应用数据目录。")
-            });
-        match opened {
-            Ok(engine) => {
-                self.engine = Some(engine);
+        if let Ok(settings) = &self.settings {
+            self.last_attempt = Some(Instant::now());
+            self.syncing = self.worker.submit(settings.clone(), local.clone());
+            if !self.syncing {
+                self.open_error = Some("设备同步服务已退出，请重新启动应用。");
+            }
+        }
+    }
+
+    pub(super) fn accept(&mut self, update: SyncUpdate) -> bool {
+        if !self.worker.current(update.generation) {
+            return false;
+        }
+        self.syncing = !update.finished;
+        match update.remote {
+            Ok(remote) => {
+                self.remote = Some(remote);
                 self.open_error = None;
             }
             Err(error) => self.open_error = Some(error),
         }
-    }
-
-    pub(super) fn is_open(&self) -> bool {
-        self.engine.is_some()
-    }
-
-    pub(super) fn transfer(
-        &mut self,
-        local: &LocalUsageData,
-        now: f64,
-        manual: bool,
-        interrupted: impl Fn() -> bool,
-    ) {
-        if let Some(engine) = self.engine.as_mut() {
-            engine.sync_interruptible(local, now, manual, interrupted);
-        }
+        true
     }
 
     pub(super) fn presentation(&mut self, local: &LocalUsageData) -> UsagePresentation {
-        match self.engine.as_mut() {
-            Some(engine) => engine.presentation(local),
-            None => self.local(local.snapshot.clone(), local.coverage),
+        let mut view = match self.remote.as_mut() {
+            Some(remote) => remote.presentation(local),
+            None => self.local(local.snapshot.clone(), Some(local)),
+        };
+        view.sync.syncing = self.syncing;
+        if let Some(error) = self.open_error {
+            view.sync.error = Some(error.to_owned());
         }
+        view
     }
 
     pub(super) fn local(
         &self,
         snapshot: UsageSnapshot,
-        coverage: Option<Coverage>,
+        local: Option<&LocalUsageData>,
     ) -> UsagePresentation {
         let mut view = UsagePresentation::local(snapshot);
         match self.settings.as_ref() {
             Ok(settings) if settings.enabled => {
-                view.sync.configured = true;
+                view = UsagePresentation::awaiting(view.snapshot, settings.device.clone(), local);
                 view.sync.error = self.open_error.map(str::to_string);
-                view.devices.push(DeviceUsage {
-                    device: settings.device.clone(),
-                    is_local: true,
-                    updated_at: None,
-                    snapshot: view.snapshot.clone(),
-                    coverage: coverage.into_iter().collect(),
-                });
+                view.sync.syncing = self.syncing;
             }
             Err(error) => view.sync.error = Some((*error).to_string()),
             _ => (),

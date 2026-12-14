@@ -1,8 +1,10 @@
 {
   "name": "codex-usage",
   "private": true,
+  "type": "module",
   "version": "1.1.0",
   "scripts": {
+    "verify": "node scripts/verify.mjs",
     "tauri": "tauri"
   },
   "devDependencies": {

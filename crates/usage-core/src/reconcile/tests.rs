@@ -95,7 +95,6 @@ fn daily_quota_preserves_verified_usage_on_either_side_of_an_early_reset() {
             now,
             quota: Some(&latest),
             events: &[],
-            official_days: &[],
             cycles: &[],
             last_updated_at: now,
             quota_history: &history,
@@ -115,7 +114,7 @@ fn daily_quota_preserves_verified_usage_on_either_side_of_an_early_reset() {
 }
 
 #[test]
-fn only_full_past_days_accept_official_totals_and_keep_local_model_usage() {
+fn past_days_and_cycles_keep_model_totals_from_events() {
     let timezone = FixedOffset::east_opt(8 * 3600).unwrap();
     let today_start = MIDNIGHT - 8.0 * 3600.0;
     let now = today_start + 3600.0;
@@ -130,31 +129,13 @@ fn only_full_past_days_accept_official_totals_and_keep_local_model_usage() {
     for event in &mut events {
         event.local_day = local_day(event.occurred_at, &timezone).unwrap();
     }
-    let [first_day, full_day, _, today] = events.clone().map(|event| event.local_day);
-    let official_days = [
-        OfficialUsageDay {
-            day: first_day,
-            tokens: 100,
-            fetched_at: now,
-        },
-        OfficialUsageDay {
-            day: full_day,
-            tokens: 20,
-            fetched_at: now,
-        },
-        OfficialUsageDay {
-            day: today,
-            tokens: 8,
-            fetched_at: now,
-        },
-    ];
+    let today = events[3].local_day;
     let cycles = update_cycles(&[], &latest, &events, &[]);
     let result = snapshot(
         SnapshotInput {
             now,
             quota: Some(&latest),
             events: &events,
-            official_days: &official_days,
             cycles: &cycles,
             last_updated_at: now,
             quota_history: &[],
@@ -166,50 +147,31 @@ fn only_full_past_days_accept_official_totals_and_keep_local_model_usage() {
     assert_eq!(result.cycle_history.len(), 8);
     assert_eq!(result.today.day, today);
     assert_eq!(result.today.displayed_tokens, 3);
-    assert_eq!(result.today.official_tokens, Some(8));
-    assert_eq!(result.recent_days[5].displayed_tokens, 20);
+    assert_eq!(result.recent_days[5].displayed_tokens, 9);
     let models = result.recent_days[5].model_usage.as_ref().unwrap();
     assert_eq!(models[0].model.as_deref(), Some("model-a"));
     assert_eq!(models[0].usage.total(), 5);
     assert_eq!(models[1].model, None);
     let cycle = result.current_cycle.unwrap();
-    assert_eq!(cycle.displayed_tokens, 30);
+    assert_eq!(cycle.displayed_tokens, 19);
     let slices = cycle.daily_usage.unwrap();
     assert_eq!(
         slices
             .iter()
             .map(|slice| slice.displayed_tokens)
             .collect::<Vec<_>>(),
-        [7, 20, 3]
+        [7, 9, 3]
     );
-    assert_eq!(result.status, Status::PartiallyCalibrated);
+    assert_eq!(result.status, Status::LocalLive);
 }
 
 #[test]
-fn latest_official_conflicts_leave_local_totals_saturated_and_do_not_mark_quota_refresh_failed() {
-    let old_day = local_day(MIDNIGHT - DAY, &Utc).unwrap();
+fn session_errors_leave_local_totals_saturated_and_do_not_mark_quota_refresh_failed() {
     let now = MIDNIGHT + 360.0;
     let latest = quota(MIDNIGHT - DAY, 2.0, now);
     let events = [
         event(MIDNIGHT - DAY + 20.0, i64::MAX, Some("test")),
         event(MIDNIGHT - DAY + 30.0, 150, Some("test")),
-    ];
-    let official_days = [
-        OfficialUsageDay {
-            day: old_day,
-            tokens: 12,
-            fetched_at: now,
-        },
-        OfficialUsageDay {
-            day: old_day,
-            tokens: 11,
-            fetched_at: now - 60.0,
-        },
-        OfficialUsageDay {
-            day: old_day,
-            tokens: 14,
-            fetched_at: now,
-        },
     ];
     let cycles = update_cycles(&[], &latest, &events, &[]);
     let result = snapshot(
@@ -217,15 +179,13 @@ fn latest_official_conflicts_leave_local_totals_saturated_and_do_not_mark_quota_
             now,
             quota: Some(&latest),
             events: &events,
-            official_days: &official_days,
             cycles: &cycles,
             last_updated_at: now,
             quota_history: &[],
-            failed_sources: &HashSet::from([FailureSource::OfficialUsage]),
+            failed_sources: &HashSet::from([FailureSource::SessionIndexing]),
         },
         &Utc,
     );
-    assert_eq!(result.recent_days[5].official_tokens, None);
     assert_eq!(result.recent_days[5].displayed_tokens, i64::MAX);
     assert_eq!(result.current_cycle.unwrap().displayed_tokens, i64::MAX);
     assert_eq!(result.status, Status::Stale);
@@ -248,7 +208,6 @@ fn early_reset_keeps_partial_day_and_cycle_quota_separate() {
             now,
             quota: Some(&latest),
             events: &[],
-            official_days: &[],
             cycles: &cycles,
             last_updated_at: now,
             quota_history: &history,
@@ -279,7 +238,6 @@ fn cycle_preserves_tokens_when_the_ingestion_timezone_has_changed() {
             now,
             quota: Some(&latest),
             events: &events,
-            official_days: &[],
             cycles: &cycles,
             last_updated_at: now,
             quota_history: &[],

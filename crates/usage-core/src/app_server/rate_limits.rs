@@ -174,7 +174,7 @@ impl RateLimits {
                     let window = window.as_ref()?;
                     let duration = window.window_duration_mins?;
                     let reset = window.resets_at?;
-                    if !(9000..=11000).contains(&duration) {
+                    if !crate::model::is_weekly(duration) {
                         return None;
                     }
                     let has_reading = patch
@@ -182,7 +182,7 @@ impl RateLimits {
                         .and_then(|patch| patch.used_percent.merged(None))
                         .is_some();
                     Some((
-                        bucket.limit_id.as_deref().unwrap_or("unknown"),
+                        bucket.limit_id.as_deref().or(key).unwrap_or("codex"),
                         window,
                         duration,
                         reset,
@@ -191,7 +191,12 @@ impl RateLimits {
                 })
             })
             .min_by_key(|(id, _, duration, reset, _)| {
-                (*id != "codex", (duration - 10080).abs(), *id, *reset)
+                (
+                    *id != "codex",
+                    (duration - crate::model::WEEK_MINUTES).abs(),
+                    *id,
+                    *reset,
+                )
             })?;
         Some((
             QuotaSnapshot {

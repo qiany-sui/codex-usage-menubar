@@ -1,11 +1,13 @@
 use super::cache::{Cache, same_content};
+use super::outbox::Outbox;
 use super::protocol::{
-    DayDocument, DayKey, Entry, MAX_BYTES, Manifest, PutResponse, Upload, canonical_url,
-    floor_millis, hex, upload_days, utc_day,
+    DayDocument, DayKey, Entry, MAX_BYTES, Manifest, PutResponse, Upload, canonical_url, hex,
+    utc_day,
 };
-use super::{LocalUsageData, SyncConfig, SyncDevice, SyncState, UsagePresentation, presentation};
+use super::{LocalUsageData, SyncConfig, SyncDevice, SyncState, presentation};
+use crate::model::floor_millis;
 use anyhow::{Result, ensure};
-use chrono::{Local, NaiveDate, Utc};
+use chrono::{NaiveDate, Utc};
 use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::{StatusCode, Url};
@@ -16,7 +18,6 @@ use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const MIN_INTERVAL: Duration = Duration::from_secs(60);
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(4);
 const CONNECTION_TEST_BYTES: usize = 1024 * 1024;
 const DAY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -44,8 +45,8 @@ pub struct SyncEngine {
     authorization: HeaderValue,
     client: Client,
     cache: Cache,
+    outbox: Outbox,
     status: SyncState,
-    last_attempt: Option<Instant>,
 }
 
 impl SyncEngine {
@@ -75,8 +76,8 @@ impl SyncEngine {
             authorization,
             client,
             cache,
+            outbox: Outbox::default(),
             status,
-            last_attempt: None,
         })
     }
 
@@ -84,53 +85,40 @@ impl SyncEngine {
         self.status.clone()
     }
 
-    pub fn presentation(&mut self, local: &LocalUsageData) -> UsagePresentation {
+    /// 只读快照可以交给本机统计线程，连接、凭据和缓存写入仍留在同步线程。
+    pub fn remote_snapshot(&mut self, local: &LocalUsageData) -> presentation::RemoteSnapshot {
         if let Err(error) = self.prepare_cache(local) {
             self.status.error = Some(error.to_string());
         }
-        let first = floor_millis(local.history_start).and_then(utc_day);
-        let retained = self
+        let rows = self
             .cache
             .days
-            .iter()
-            .filter(|((_, day), _)| first.is_none_or(|first| *day >= first));
-        presentation::build(
-            local,
-            &self.config.device,
-            retained
-                .clone()
-                .filter_map(|(_, row)| row.document.as_ref()),
-            retained.filter_map(|(_, row)| row.entry.as_ref()),
-            self.state(),
-            &Local,
-        )
+            .values()
+            .filter_map(|row| Some((row.entry.clone()?, row.document.clone())));
+        presentation::RemoteSnapshot::new(self.config.device.clone(), self.state(), rows)
     }
 
-    /// A bounded transfer pass. Successful day operations are durable even if other days fail.
-    pub fn sync(&mut self, local: &LocalUsageData, now: f64, manual: bool) {
-        self.sync_interruptible(local, now, manual, || false);
+    #[cfg(test)]
+    pub fn presentation(&mut self, local: &LocalUsageData) -> super::UsagePresentation {
+        self.remote_snapshot(local).presentation(local)
     }
 
-    /// Finish the current HTTP request, then yield to a pending desktop command.
+    #[cfg(test)]
+    pub(super) fn sync(&mut self, local: &LocalUsageData, now: f64) {
+        self.sync_interruptible(local, now, || false);
+    }
+
+    /// 调度由桌面端负责。当前 HTTP 请求结束后，失效的任务不会发起下一次请求。
     pub fn sync_interruptible(
         &mut self,
         local: &LocalUsageData,
         now: f64,
-        manual: bool,
         interrupted: impl Fn() -> bool,
     ) {
         if interrupted() {
             return;
         }
-        if !manual
-            && self
-                .last_attempt
-                .is_some_and(|time| time.elapsed() < MIN_INTERVAL)
-        {
-            return;
-        }
         let started = Instant::now();
-        self.last_attempt = Some(started);
         self.status.syncing = true;
         let pass = Pass {
             deadline: started + PASS_TIMEOUT,
@@ -173,7 +161,10 @@ impl SyncEngine {
         let today = floor_millis(now)
             .and_then(utc_day)
             .ok_or_else(|| anyhow::anyhow!("invalid sync clock"))?;
-        let mut uploads = upload_days(local, &self.config.device);
+        self.outbox
+            .prepare(local, &self.config.device)
+            .map_err(|_| anyhow::anyhow!("invalid local sync records"))?;
+        let uploads = &self.outbox.days;
         if !pass.permits(MANIFEST_TIMEOUT) {
             return Ok(());
         }
@@ -196,7 +187,7 @@ impl SyncEngine {
             .save_entries(from, manifest.values().cloned())
             .map_err(|_| cache_error())?;
         let mut jobs = Vec::new();
-        for (&day, upload) in &uploads {
+        for (&day, upload) in uploads {
             let key = (self.config.device.id.clone(), day);
             let (attempts, sent) = self
                 .cache
@@ -205,9 +196,7 @@ impl SyncEngine {
                 .map_or((0, None), |row| (row.upload_attempts, row.sent.as_ref()));
             let expected = manifest.get(&key);
             // Acknowledgement belongs to the local contents and the specific server revision.
-            let fingerprint = upload
-                .fingerprint()
-                .map_err(|_| anyhow::anyhow!("invalid local sync records"))?;
+            let fingerprint = upload.fingerprint.clone();
             let unchanged = expected
                 .zip(sent)
                 .is_some_and(|(entry, (previous, revision))| {
@@ -248,9 +237,9 @@ impl SyncEngine {
             if !pass.permits(2 * DAY_TIMEOUT + STAGE_MARGIN) {
                 break;
             }
-            let Some(mut upload) = uploads.remove(&day) else {
-                continue;
-            };
+            let upload = self
+                .outbox
+                .document(&self.config.device, day, &uploads[&day], unchanged);
             let prior = manifest.get(&key);
             let result = self
                 .cache
@@ -258,10 +247,6 @@ impl SyncEngine {
                 .map_err(|_| cache_error())
                 .and_then(|()| {
                     upload.validate()?;
-                    if unchanged {
-                        upload.events.clear();
-                        upload.quota_snapshots.clear();
-                    }
                     self.put(&upload, prior, pass)
                 })
                 .and_then(|entry| {

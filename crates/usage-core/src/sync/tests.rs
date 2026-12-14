@@ -51,7 +51,6 @@ fn local(events: Vec<StoredUsageEvent>, quota: Option<QuotaSnapshot>) -> LocalUs
                 now: NOW,
                 quota: quota.as_ref(),
                 events: &events,
-                official_days: &[],
                 cycles: &[],
                 last_updated_at: NOW,
                 quota_history: &[],
@@ -59,8 +58,8 @@ fn local(events: Vec<StoredUsageEvent>, quota: Option<QuotaSnapshot>) -> LocalUs
             },
             &Utc,
         ),
-        events,
-        quota_history: quota.into_iter().collect(),
+        events: Arc::new(events),
+        quota_history: Arc::new(quota.into_iter().collect()),
         failed_sources: Default::default(),
         coverage: Some(Coverage {
             from_ms: DAY_START,
@@ -112,7 +111,7 @@ fn aggregate_deduplicates_self_and_cross_device_events_and_preserves_device_mode
     );
     assert!(presentation.combined_available);
     assert_eq!(presentation.snapshot.today.displayed_tokens, 150);
-    assert_eq!(presentation.duplicate_tokens, 100);
+    assert_eq!(presentation.snapshot.today.reading.duplicate_tokens, 100);
     assert_eq!(presentation.devices[0].snapshot.today.displayed_tokens, 100);
     assert_eq!(presentation.devices[1].snapshot.today.displayed_tokens, 150);
     assert_eq!(
@@ -226,7 +225,7 @@ fn own_cache_only_events_cannot_inflate_today_history_or_shared_cycle() {
             .collect::<Vec<_>>(),
         [200, 100]
     );
-    assert_eq!(view.duplicate_tokens, 0);
+    assert_eq!(view.snapshot.today.reading.duplicate_tokens, 0);
     own_today.upload.events[0].input_tokens += 1;
     assert!(!build(&own_today).combined_available);
 }
@@ -408,10 +407,7 @@ impl Fixture {
                                 std::io::ErrorKind::BrokenPipe
                                     | std::io::ErrorKind::ConnectionReset
                             )
-                        }) =>
-                    {
-                        ()
-                    }
+                        }) => {}
                     Err(error) => panic!("fixture failed: {error}"),
                 }
             }
@@ -515,8 +511,27 @@ fn serve_fixture(connection: &mut TcpStream, state: &Mutex<ServerState>) -> anyh
                 .push((method, path.clone(), upload.events.len()));
             if state.denied_upload == Some(key.1) {
                 (413, "", json!({"private": "fixture raw error"}))
+            } else if state.days.get(&key).is_some_and(|old| {
+                upload.coverage.from_ms > old.upload.coverage.to_ms
+                    || upload.coverage.to_ms < old.upload.coverage.from_ms
+                    || upload.quota_snapshots.iter().any(|q| {
+                        old.upload.quota_snapshots.iter().any(|prior| {
+                            prior.limit_id == q.limit_id
+                                && prior.fetched_at == q.fetched_at
+                                && prior != q
+                        })
+                    })
+            }) {
+                (409, "", json!({}))
             } else {
                 if let Some(previous) = state.days.remove(&key) {
+                    upload
+                        .quota_snapshots
+                        .extend(previous.upload.quota_snapshots);
+                    upload
+                        .quota_snapshots
+                        .sort_unstable_by(protocol::quota_order);
+                    upload.quota_snapshots.dedup();
                     upload.events.extend(previous.upload.events);
                     upload.events.sort_unstable_by(|a, b| a.id.cmp(&b.id));
                     upload.events.dedup_by(|a, b| a.id == b.id);
@@ -592,7 +607,7 @@ fn cache_keeps_coverage_only_updates_and_last_good_documents_on_failures() -> an
         .insert((WIN_ID.into(), day), remote);
     let mut local = local(vec![event(1, 100, 100, None)], None);
     let mut engine = server.open(root.path(), device(MAC_ID))?;
-    engine.sync(&local, NOW, false);
+    engine.sync(&local, NOW);
     assert_eq!(engine.state().error, None);
     let get_count = |state: &ServerState| {
         state
@@ -602,14 +617,6 @@ fn cache_keeps_coverage_only_updates_and_last_good_documents_on_failures() -> an
             .count()
     };
     assert_eq!(get_count(&server.state.lock().unwrap()), 2);
-    let attempts = server.state.lock().unwrap().requests.len();
-    engine.sync(&local, NOW, false);
-    assert_eq!(
-        server.state.lock().unwrap().requests.len(),
-        attempts,
-        "scheduled requests throttled"
-    );
-
     {
         let mut state = server.state.lock().unwrap();
         let document = state.days.get_mut(&(WIN_ID.into(), day)).unwrap();
@@ -617,7 +624,7 @@ fn cache_keeps_coverage_only_updates_and_last_good_documents_on_failures() -> an
         document.upload.coverage.to_ms += 1000;
     }
     local.coverage.as_mut().unwrap().to_ms += 1000;
-    engine.sync(&local, NOW + 1.0, true);
+    engine.sync(&local, NOW + 1.0);
     assert_eq!(engine.state().error, None);
     assert_eq!(get_count(&server.state.lock().unwrap()), 2);
     assert!(
@@ -662,7 +669,7 @@ fn cache_keeps_coverage_only_updates_and_last_good_documents_on_failures() -> an
         document.revision = document.upload.fingerprint()?;
         document.upload.coverage.to_ms += 1000;
     }
-    engine.sync(&local, NOW + 2.0, true);
+    engine.sync(&local, NOW + 2.0);
     assert_eq!(
         engine.state().error.as_deref(),
         Some("invalid sync server response")
@@ -673,7 +680,7 @@ fn cache_keeps_coverage_only_updates_and_last_good_documents_on_failures() -> an
     drop(engine);
     server.stop();
     let mut restarted = server.open(root.path(), device(MAC_ID))?;
-    restarted.sync(&local, NOW + 3.0, true);
+    restarted.sync(&local, NOW + 3.0);
     assert!(restarted.state().error.is_some());
     assert!(restarted.presentation(&local).combined_available);
     assert_eq!(current_total(&restarted.presentation(&local)), 150);
@@ -710,11 +717,9 @@ fn bounded_backfill_keeps_going_when_today_changes_and_another_day_fails() -> an
     let blocked_day = today.pred_opt().unwrap();
     server.state.lock().unwrap().denied_upload = Some(blocked_day);
     for pass in 0..4 {
-        local
-            .events
-            .push(event(10 + pass, 1000 + i64::from(pass), 21, None));
+        Arc::make_mut(&mut local.events).push(event(10 + pass, 1000 + i64::from(pass), 21, None));
         let mut engine = server.open(root.path(), device(MAC_ID))?;
-        engine.sync(&local, NOW, true);
+        engine.sync(&local, NOW);
     }
     {
         let mut state = server.state.lock().unwrap();
@@ -732,7 +737,7 @@ fn bounded_backfill_keeps_going_when_today_changes_and_another_day_fails() -> an
         state.denied_upload = None;
     }
     let mut engine = server.open(root.path(), device(MAC_ID))?;
-    engine.sync(&local, NOW + 1.0, true);
+    engine.sync(&local, NOW + 1.0);
     assert_eq!(engine.state().error, None);
     assert_eq!(engine.state().pending_days, 0);
     assert_eq!(server.state.lock().unwrap().days.len(), 11);
@@ -768,7 +773,7 @@ fn constantly_changing_today_downloads_leave_a_slot_for_history_after_restart() 
         state.days.insert((WIN_ID.into(), yesterday), previous);
     }
     let mut initial = server.open(root.path(), device(MAC_ID))?;
-    initial.sync(&local, NOW, true);
+    initial.sync(&local, NOW);
     assert_eq!(initial.state().error, None);
     assert_eq!(initial.state().pending_days, 1);
     drop(initial);
@@ -788,7 +793,7 @@ fn constantly_changing_today_downloads_leave_a_slot_for_history_after_restart() 
         }
     }
     let mut reopened = server.open(root.path(), device(MAC_ID))?;
-    reopened.sync(&local, NOW, true);
+    reopened.sync(&local, NOW);
     assert_eq!(reopened.state().error, None);
     let state = server.state.lock().unwrap();
     assert!(state.requests.iter().any(|(method, path, _)| {
@@ -805,7 +810,7 @@ fn offline_restart_preserves_unattempted_upload_count() -> anyhow::Result<()> {
     local.coverage.as_mut().unwrap().from_ms = DAY_START - 10 * protocol::DAY_MS;
     local.history_start = local.coverage.unwrap().from_ms as f64 / 1000.0;
     let mut initial = server.open(root.path(), device(MAC_ID))?;
-    initial.sync(&local, NOW, true);
+    initial.sync(&local, NOW);
     assert_eq!(server.state.lock().unwrap().days.len(), 4);
     assert_eq!(initial.state().pending_days, 7);
     assert_eq!(initial.state().last_success_at, Some(NOW));
@@ -813,7 +818,7 @@ fn offline_restart_preserves_unattempted_upload_count() -> anyhow::Result<()> {
     server.stop();
     let mut reopened = server.open(root.path(), device(MAC_ID))?;
     assert_eq!(reopened.state().pending_days, 7);
-    reopened.sync(&local, NOW + 1.0, true);
+    reopened.sync(&local, NOW + 1.0);
     assert!(reopened.state().error.is_some());
     assert_eq!(reopened.state().pending_days, 7);
     Ok(())
@@ -875,7 +880,7 @@ fn redirect_and_error_bodies_do_not_forward_or_disclose_the_credential() -> anyh
     server.state.lock().unwrap().redirect = true;
     let root = tempfile::tempdir()?;
     let mut engine = server.open(root.path(), device(MAC_ID))?;
-    engine.sync(&local(vec![], None), NOW, true);
+    engine.sync(&local(vec![], None), NOW);
     assert_eq!(
         engine.state().error.as_deref(),
         Some("sync server redirected the request")
@@ -998,7 +1003,7 @@ fn first_manifest_even_if_empty_controls_offline_combined_availability() -> anyh
         SyncConfig::new(&server.url, device(MAC_ID))?,
         "wrong".into(),
     )?;
-    denied.sync(&data, NOW, true);
+    denied.sync(&data, NOW);
     assert_eq!(
         denied.state().error.as_deref(),
         Some("sync authentication failed")
@@ -1013,10 +1018,10 @@ fn first_manifest_even_if_empty_controls_offline_combined_availability() -> anyh
     assert_eq!(denied.state().pending_days, 1);
     data.coverage.as_mut().unwrap().to_ms += protocol::DAY_MS;
     data.now += 86_400.0;
-    denied.sync(&data, NOW + 86_400.0, true);
+    denied.sync(&data, NOW + 86_400.0);
     assert_eq!(denied.state().pending_days, 2);
     let scanned = data.coverage.take();
-    denied.sync(&data, NOW + 86_401.0, true);
+    denied.sync(&data, NOW + 86_401.0);
     assert_eq!(
         denied.state().pending_days,
         2,
@@ -1030,7 +1035,7 @@ fn first_manifest_even_if_empty_controls_offline_combined_availability() -> anyh
     server.state.lock().unwrap().denied_upload = utc_day(DAY_START);
     data.coverage.as_mut().unwrap().to_ms -= protocol::DAY_MS;
     data.now = NOW;
-    engine.sync(&data, NOW, true);
+    engine.sync(&data, NOW);
     assert!(engine.state().error.is_some());
     assert_eq!(engine.state().last_success_at, None);
     assert!(
@@ -1040,7 +1045,7 @@ fn first_manifest_even_if_empty_controls_offline_combined_availability() -> anyh
     drop(engine);
     server.stop();
     let mut restarted = server.open(root.path(), device(MAC_ID))?;
-    restarted.sync(&data, NOW, true);
+    restarted.sync(&data, NOW);
     assert!(restarted.state().error.is_some());
     assert!(restarted.presentation(&data).combined_available);
     Ok(())
@@ -1062,7 +1067,7 @@ fn slow_day_transfers_finish_and_history_progresses_in_the_same_pass() -> anyhow
     let yesterday = today.pred_opt().unwrap();
     server.state.lock().unwrap().delay_day = Some(today);
     let mut engine = server.open(root.path(), device(MAC_ID))?;
-    engine.sync(&data, NOW, true);
+    engine.sync(&data, NOW);
     assert_eq!(engine.state().error, None);
     assert_eq!(engine.state().pending_days, 0);
     let state = server.state.lock().unwrap();
@@ -1083,8 +1088,8 @@ fn slow_day_transfers_finish_and_history_progresses_in_the_same_pass() -> anyhow
         state.days.insert((WIN_ID.into(), today), remote);
     }
     data.coverage.as_mut().unwrap().from_ms -= protocol::DAY_MS;
-    data.events.push(event(255, 9000, 25, None));
-    engine.sync(&data, NOW, true);
+    Arc::make_mut(&mut data.events).push(event(255, 9000, 25, None));
+    engine.sync(&data, NOW);
     assert_eq!(
         engine.state().error.as_deref(),
         Some("sync day exceeds server limit")
@@ -1162,7 +1167,7 @@ fn interrupt_after_first_upload_keeps_pending_work_for_resume() -> anyhow::Resul
     let mut data = local(vec![event(1, 100, 100, None)], None);
     data.coverage.as_mut().unwrap().from_ms -= protocol::DAY_MS;
     let mut engine = server.open(root.path(), device(MAC_ID))?;
-    engine.sync_interruptible(&data, NOW, true, || {
+    engine.sync_interruptible(&data, NOW, || {
         server.state.lock().unwrap().requests.len() >= 2
     });
     assert_eq!(server.state.lock().unwrap().requests.len(), 2);
@@ -1170,7 +1175,7 @@ fn interrupt_after_first_upload_keeps_pending_work_for_resume() -> anyhow::Resul
     assert_eq!(engine.state().last_success_at, None);
     drop(engine);
     let mut reopened = server.open(root.path(), device(MAC_ID))?;
-    reopened.sync(&data, NOW, true);
+    reopened.sync(&data, NOW);
     assert_eq!(reopened.state().pending_days, 0);
     let state = server.state.lock().unwrap();
     assert_eq!(
@@ -1180,6 +1185,177 @@ fn interrupt_after_first_upload_keeps_pending_work_for_resume() -> anyhow::Resul
             .filter(|(method, _, _)| method == "PUT")
             .count(),
         2
+    );
+    Ok(())
+}
+
+#[test]
+fn successful_manifest_excludes_removed_days_from_totals_even_after_restart() -> anyhow::Result<()>
+{
+    let server = Fixture::start()?;
+    let root = tempfile::tempdir()?;
+    let day = utc_day(DAY_START).unwrap();
+    let mut remote = doc(WIN_ID, vec![event(2, 600, 50, None)], vec![]);
+    remote.revision = remote.upload.fingerprint()?;
+    server
+        .state
+        .lock()
+        .unwrap()
+        .days
+        .insert((WIN_ID.into(), day), remote);
+    let local = local(vec![event(1, 100, 100, None)], None);
+    let mut engine = server.open(root.path(), device(MAC_ID))?;
+    engine.sync(&local, NOW);
+    assert_eq!(engine.presentation(&local).devices.len(), 2);
+    server
+        .state
+        .lock()
+        .unwrap()
+        .days
+        .remove(&(WIN_ID.into(), day));
+    engine.sync(&local, NOW + 1.0);
+    assert_eq!(engine.state().error, None);
+    assert_eq!(engine.presentation(&local).devices.len(), 1);
+    drop(engine);
+    let mut engine = server.open(root.path(), device(MAC_ID))?;
+    assert_eq!(engine.presentation(&local).devices.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn local_coverage_uses_the_scan_time_without_extending_remote_or_failed_scans() {
+    use crate::model::{FailureSource, Recording};
+    let mut source = local(vec![], None);
+    let mut other = doc(WIN_ID, vec![], vec![]);
+    other.upload.coverage.to_ms = source.coverage.unwrap().to_ms;
+    source.now += 0.375; // CLI 和发布晚于目录扫描
+    let view = |data: &LocalUsageData| {
+        presentation::build(
+            data,
+            &device(MAC_ID),
+            [&other],
+            [&other.entry()],
+            SyncState::default(),
+            &Utc,
+        )
+    };
+    let result = view(&source);
+    assert_eq!(
+        result.devices[0].snapshot.today.reading.coverage,
+        Recording::Complete
+    );
+    assert!(result.devices[0].snapshot.today.reading.visible);
+    assert_eq!(
+        result.devices[1].snapshot.today.reading.coverage,
+        Recording::Partial
+    );
+    assert!(!result.snapshot.today.reading.visible);
+    assert_eq!(result.devices[0].coverage[0].to_ms, (NOW * 1000.) as i64);
+    source.failed_sources.insert(FailureSource::SessionIndexing);
+    assert!(!view(&source).devices[0].snapshot.today.reading.visible);
+    source.failed_sources.clear();
+    source.now += 301.;
+    assert!(!view(&source).devices[0].snapshot.today.reading.visible);
+}
+
+#[test]
+fn zero_requires_complete_coverage_and_device_ipc_omits_account_quota() -> anyhow::Result<()> {
+    use crate::model::Recording;
+    let local = local(vec![], None);
+    let mut remote = doc(WIN_ID, vec![], vec![]);
+    let build = |remote: &DayDocument| {
+        presentation::build(
+            &local,
+            &device(MAC_ID),
+            [remote],
+            [&remote.entry()],
+            SyncState::default(),
+            &Utc,
+        )
+    };
+    let partial = build(&remote);
+    assert_eq!(
+        partial.devices[1].snapshot.today.reading.coverage,
+        Recording::Partial
+    );
+    assert!(!partial.snapshot.today.reading.visible);
+    assert!(!partial.snapshot.recent_days[5].reading.visible);
+    remote.upload.coverage.to_ms = (NOW * 1000.) as i64;
+    let complete = build(&remote);
+    assert!(complete.snapshot.today.reading.visible);
+    let json = serde_json::to_value(&complete)?;
+    assert_eq!(json["snapshot"]["today"]["reading"]["coverage"], "complete");
+    let device = &json["devices"][1]["snapshot"];
+    assert!(device.get("quota").is_none());
+    assert!(device["today"].get("quotaSegments").is_none());
+    assert_eq!(device["today"]["reading"]["visible"], true);
+    Ok(())
+}
+
+#[test]
+fn only_changed_utc_days_are_rehashed_and_coverage_only_keeps_quota() -> anyhow::Result<()> {
+    let quota = QuotaSnapshot {
+        limit_id: "codex".into(),
+        used_percent: 25.,
+        window_duration_minutes: 10_080,
+        starts_at: NOW - 30.,
+        resets_at: NOW + 604770.,
+        fetched_at: NOW - 10.,
+    };
+    let mut data = local(
+        vec![event(2, -1234, 123, None), event(1, 123, 456, None)],
+        Some(quota.clone()),
+    );
+    data.coverage.as_mut().unwrap().from_ms -= protocol::DAY_MS;
+    let device = device(MAC_ID);
+    let mut uploads = outbox::Outbox::default();
+    uploads.prepare(&data, &device)?;
+    assert_eq!(uploads.hashed, 2);
+    let today = utc_day(DAY_START).unwrap();
+    assert_eq!(
+        uploads.days[&today].fingerprint,
+        doc(MAC_ID, vec![event(1, 123, 456, None)], vec![quota.clone()])
+            .upload
+            .fingerprint()?
+    );
+    let root = tempfile::tempdir()?;
+    let server = Fixture::start()?;
+    let mut engine = server.open(root.path(), device.clone())?;
+    engine.sync(&data, NOW);
+    assert_eq!(engine.state().error, None);
+    data.coverage.as_mut().unwrap().to_ms += 1000;
+    uploads.prepare(&data, &device)?;
+    assert_eq!(uploads.hashed, 0);
+    engine.sync(&data, NOW + 1.);
+    assert_eq!(engine.state().error, None);
+    {
+        let state = server.state.lock().unwrap();
+        let body = &state.days[&(MAC_ID.to_owned(), today)].upload;
+        assert_eq!(body.quota_snapshots, vec![quota]);
+        assert_eq!(body.events.len(), 1);
+        assert_eq!(
+            state
+                .requests
+                .iter()
+                .rfind(|(method, _, _)| method == "PUT")
+                .unwrap()
+                .2,
+            0
+        );
+    }
+    Arc::make_mut(&mut data.events).push(event(3, 456, 100, None));
+    uploads.prepare(&data, &device)?;
+    assert_eq!(uploads.hashed, 1);
+    let bounds = data.coverage.as_mut().unwrap();
+    bounds.from_ms = bounds.to_ms + 1000;
+    bounds.to_ms += 2000;
+    engine.sync(&data, NOW + 3.);
+    assert!(
+        engine
+            .state()
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("conflict"))
     );
     Ok(())
 }
