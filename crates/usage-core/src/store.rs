@@ -98,6 +98,7 @@ impl Store {
             )?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
+        index::migrate_origins(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -174,6 +175,7 @@ impl Store {
                     cached_input_tokens, output_tokens, model
              FROM usage_events
              WHERE occurred_at >= ? AND occurred_at < ?
+               AND signature NOT IN (SELECT signature FROM event_conflicts)
                AND signature NOT IN (
                  SELECT o.signature FROM event_origins o WHERE o.active = 0
                  AND NOT EXISTS (SELECT 1 FROM event_origins a WHERE a.signature = o.signature AND a.active = 1)

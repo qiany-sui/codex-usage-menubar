@@ -162,6 +162,10 @@ impl SessionIndexer {
             scan.state = scan.state.max(file.state);
             scan.blocked_days.extend(file.blocked_days);
         }
+        // 最后一份副本可能消除前面的冲突，按整轮扫描结束后的结果判定。
+        for time in store.conflict_times()? {
+            scan.block(Some(time));
+        }
         Ok(scan)
     }
 
@@ -193,7 +197,7 @@ impl SessionIndexer {
                 _ => return Ok(false),
             }
         }
-        Ok(true)
+        Ok(store.conflict_times()?.is_empty())
     }
 
     fn index_file(

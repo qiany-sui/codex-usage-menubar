@@ -1835,3 +1835,53 @@ fn session_hint_is_local_only_and_must_agree_with_remote_official_observations()
     );
     Ok(())
 }
+
+#[test]
+fn conflicting_copies_do_not_publish_either_side_of_a_cross_day_delta() -> anyhow::Result<()> {
+    use crate::service::{RefreshReason, UsageService};
+    use std::fs;
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("sessions");
+    fs::create_dir(&dir)?;
+    let a = dir.join("a.jsonl");
+    let b = dir.join("b.jsonl");
+    let records =
+        |prefix| indexed_record(DAY_START - 1000, prefix) + &indexed_record(DAY_START + 1000, 150);
+    for file in [&a, &b] {
+        fs::write(file, records(100))?;
+    }
+    let mut core = UsageService::open(
+        &root.path().join("db"),
+        root.path().into(),
+        Some(root.path().into()),
+    )?;
+    core.refresh(RefreshReason::SessionsChanged, NOW, |_| {})?;
+    fs::write(&a, records(120))?;
+    core.refresh_files(&[a], NOW + 1.)?;
+    let local = core.local_usage(NOW + 1.)?;
+    assert!(local.scan_failed());
+    let day = utc_day(DAY_START).unwrap();
+    let previous = day.pred_opt().unwrap();
+    let device = device(MAC_ID);
+    let mut out = outbox::Outbox::default();
+    out.prepare(&local, &device)?;
+    assert!(!out.days.contains_key(&previous));
+    assert!(!out.days.contains_key(&day));
+    assert!(out.days.contains_key(&previous.pred_opt().unwrap()));
+
+    fs::write(b, records(120))?;
+    core.refresh(RefreshReason::SessionsChanged, NOW + 2., |_| {})?;
+    let local = core.local_usage(NOW + 2.)?;
+    assert!(!local.scan_failed());
+    let fixture = Fixture::start()?;
+    let mut engine = fixture.open(root.path(), device)?;
+    engine.sync(&local, NOW + 2.);
+    assert_eq!(engine.state().error, None);
+    let state = fixture.state.lock().unwrap();
+    for (date, expected) in [(previous, 120), (day, 30)] {
+        let body = &state.days[&(MAC_ID.into(), date)].upload;
+        assert_eq!(body.events.len(), 1);
+        assert_eq!(body.events[0].input_tokens, expected);
+    }
+    Ok(())
+}

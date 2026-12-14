@@ -423,3 +423,75 @@ fn rewritten_file_removes_only_its_own_session_quota() -> Result<()> {
     assert!(!readings[1].is_from_session);
     Ok(())
 }
+
+#[test]
+fn removing_one_quota_copy_restores_the_remaining_contribution() -> Result<()> {
+    let mut store = Store::open(Path::new(":memory:"))?;
+    let first = cursor();
+    let other = FileCursor {
+        path_hash: vec![2; 32],
+        ..first.clone()
+    };
+    store.ingest(&[], &[quota(91., 36.)], &first)?;
+    store.ingest(&[], &[quota(91., 31.)], &other)?;
+    let checkpoint = store.session_checkpoint(&first.path_hash)?.unwrap();
+    store.ingest_session(&[], &Default::default(), &[], &first, &checkpoint, true)?;
+    assert_eq!(
+        store.quota_readings(200., "codex")?[0].quota,
+        quota(91., 31.)
+    );
+    Ok(())
+}
+
+#[test]
+fn upgrading_shared_origins_rechecks_only_duplicate_files_once() -> Result<()> {
+    let (_root, path) = database();
+    let fixture = Connection::open(&path)?;
+    fixture.execute_batch(include_str!("swift_v3.sql"))?;
+    fixture.execute_batch(
+        "CREATE TABLE event_origins (
+            signature BLOB NOT NULL REFERENCES usage_events(signature) ON DELETE CASCADE,
+            path_hash BLOB NOT NULL, estimated INTEGER NOT NULL, active INTEGER NOT NULL,
+            PRIMARY KEY(signature,path_hash)) WITHOUT ROWID;
+         CREATE TABLE session_checkpoints (
+            path_hash BLOB PRIMARY KEY, committed_offset INTEGER, digest BLOB, invalid INTEGER, stamp BLOB);
+         CREATE TABLE session_quota_origins (
+            fetched_at REAL NOT NULL REFERENCES quota_snapshots(fetched_at) ON DELETE CASCADE,
+            path_hash BLOB NOT NULL, PRIMARY KEY(fetched_at,path_hash)) WITHOUT ROWID;
+         INSERT INTO usage_events VALUES (x'01',101,'2024-02-29',12,4,2,'alpha');
+         INSERT INTO event_origins VALUES (x'01',x'01',0,1),(x'01',x'02',0,1);
+         INSERT INTO quota_snapshots VALUES (91,'codex',15,10080,60.5,604860.5,1);
+         INSERT INTO session_quota_origins VALUES (91,x'01'),(91,x'03');
+         INSERT INTO session_checkpoints VALUES (x'01',10,x'01',0,x'00'),(x'02',20,x'02',0,x'00'),
+            (x'03',30,x'03',0,x'00'),(x'04',40,x'04',0,x'00');",
+    )?;
+    let mut store = Store::open(&path)?;
+    for id in [1, 2, 3] {
+        assert!(store.session_checkpoint(&[id])?.unwrap().digest.is_empty());
+    }
+    assert_eq!(store.session_checkpoint(&[4])?.unwrap().digest, [4]);
+    let mut checkpoint = store.session_checkpoint(&[1])?.unwrap();
+    checkpoint.digest = vec![1; 33];
+    let source = FileCursor {
+        path_hash: vec![1],
+        committed_offset: 10,
+        ..cursor()
+    };
+    store.ingest_session(&[], &Default::default(), &[], &source, &checkpoint, true)?;
+    drop(store);
+    let store = Store::open(&path)?;
+    let rows = store.events(0., 200.)?;
+    assert_eq!(rows[0], event());
+    assert_eq!(rows[1].usage.input_tokens, 12);
+    assert_eq!(rows[1].model.as_deref(), Some("alpha"));
+    assert_eq!(
+        store.quota_readings(200., "codex")?[1].quota,
+        quota(91., 15.)
+    );
+    assert_eq!(
+        store.session_checkpoint(&[1])?.unwrap().digest,
+        checkpoint.digest
+    );
+    assert_eq!(schema_version(&fixture)?, 3);
+    Ok(())
+}

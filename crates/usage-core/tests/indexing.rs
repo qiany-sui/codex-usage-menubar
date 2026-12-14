@@ -294,3 +294,81 @@ fn mixed_counts_handle_first_single_and_do_not_invent_resets() -> anyhow::Result
     }
     Ok(())
 }
+
+#[test]
+fn rewritten_twins_recover_when_their_deltas_and_models_agree_again() -> anyhow::Result<()> {
+    let contents = |name: &str, count| {
+        format!("{{\"type\":\"turn_context\",\"payload\":{{\"model\":\"{name}\"}}}}\n")
+            + &record(1, count)
+            + &record(2, 150)
+    };
+    for (count, restart) in [(120, false), (120, true), (100, true)] {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("sessions");
+        fs::create_dir(&dir)?;
+        let a = dir.join("a.jsonl");
+        let b = dir.join("b.jsonl");
+        for path in [&a, &b] {
+            fs::write(path, contents("alpha", 100))?;
+        }
+        let mut service = open(root.path())?;
+        assert_eq!(refresh(&mut service)?, 150);
+        fs::write(&a, contents("bravo", count))?;
+        service.refresh_files(&[a], NOW + 1.)?;
+        assert_eq!(
+            service
+                .local_usage(NOW + 1.)?
+                .failed_sources
+                .contains(&usage_core::model::FailureSource::SessionIndexing),
+            count != 100
+        );
+        if restart {
+            drop(service);
+            service = open(root.path())?;
+            refresh(&mut service)?;
+            assert_eq!(
+                !service.local_usage(NOW)?.failed_sources.is_empty(),
+                count != 100
+            );
+        }
+        fs::write(&b, contents("bravo", count))?;
+        for reopen in [false, true] {
+            if reopen {
+                drop(service);
+                service = open(root.path())?;
+            }
+            assert_eq!(refresh(&mut service)?, 150);
+            let data = service.local_usage(NOW)?;
+            assert!(data.failed_sources.is_empty());
+            assert!(
+                data.events
+                    .iter()
+                    .all(|e| e.model.as_deref() == Some("bravo"))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn truncated_copy_recovers_its_own_count_after_full_source_is_rewritten() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("sessions");
+    fs::create_dir(&dir)?;
+    let full = dir.join("a.jsonl");
+    let context = "{\"type\":\"turn_context\",\"payload\":{\"model\":\"alpha\"}}\n";
+    fs::write(
+        &full,
+        context.to_string() + &record(1, 100) + &record(2, 150),
+    )?;
+    fs::write(dir.join("b.jsonl"), record(2, 150))?;
+    assert_eq!(refresh(&mut open(root.path())?)?, 150);
+    fs::write(&full, record(3, 180))?;
+    let mut service = open(root.path())?;
+    assert_eq!(refresh(&mut service)?, 330);
+    let data = service.local_usage(NOW)?;
+    assert_eq!(data.events[0].usage.input_tokens, 150);
+    assert_eq!(data.events[0].model, None);
+    assert!(data.failed_sources.is_empty());
+    Ok(())
+}
