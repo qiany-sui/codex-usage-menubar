@@ -1,4 +1,4 @@
-use super::executable::windows_executable_in;
+use super::executable::{windows_desktop_executable, windows_executable_in};
 use super::*;
 
 #[test]
@@ -69,6 +69,35 @@ fn finds_npm_native_executable_without_using_windows_command_shims() -> Result<(
     std::fs::create_dir_all(native.parent().unwrap())?;
     std::fs::write(&native, "")?;
     assert_eq!(windows_executable_in(temp.path()), Some(native));
+    Ok(())
+}
+
+#[test]
+fn finds_the_newest_codex_desktop_cli_without_a_path_entry() -> Result<()> {
+    let local_data = tempfile::tempdir()?;
+    let cache = local_data.path().join("OpenAI/Codex/bin");
+    let newest = cache.join("05cc0fd428644ef6/codex.exe");
+    let older = cache.join("ff0ce9ee82b74311/codex.exe");
+    let helper = cache.join("6c28d40b8edcb922/codex-code-mode-host.exe");
+    for path in [&newest, &older, &helper] {
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::File::create(path)?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&older)?
+        .set_times(std::fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))?;
+    assert_eq!(windows_desktop_executable(local_data.path()), Some(newest));
+
+    let standalone = local_data
+        .path()
+        .join("Programs/OpenAI/Codex/bin/codex.exe");
+    std::fs::create_dir_all(standalone.parent().unwrap())?;
+    std::fs::File::create(&standalone)?;
+    assert_eq!(
+        windows_desktop_executable(local_data.path()),
+        Some(standalone)
+    );
     Ok(())
 }
 

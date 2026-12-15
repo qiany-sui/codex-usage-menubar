@@ -62,9 +62,28 @@ pub(super) fn find_executable() -> Option<PathBuf> {
         .or_else(|| {
             env::var_os("LOCALAPPDATA")
                 .and_then(absolute_path)
-                .map(|path| path.join("Programs/OpenAI/Codex/bin/codex.exe"))
-                .filter(|path| is_windows_executable(path))
+                .and_then(|path| windows_desktop_executable(&path))
         })
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn windows_desktop_executable(local_data: &Path) -> Option<PathBuf> {
+    let standalone = local_data.join("Programs/OpenAI/Codex/bin/codex.exe");
+    if is_windows_executable(&standalone) {
+        return Some(standalone);
+    }
+    // 桌面版按内容哈希缓存 CLI，目录名不反映版本顺序。
+    std::fs::read_dir(local_data.join("OpenAI/Codex/bin"))
+        .ok()?
+        .filter_map(|entry| {
+            let executable = entry.ok()?.path().join("codex.exe");
+            let metadata = executable.metadata().ok()?;
+            metadata
+                .is_file()
+                .then(|| (metadata.modified().ok(), executable))
+        })
+        .max()
+        .map(|(_, executable)| executable)
 }
 
 #[cfg(any(windows, test))]
