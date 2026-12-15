@@ -436,11 +436,7 @@ fn expanded_history_after_clock_rollback_recovers_available_files_and_limits_mis
     Ok(())
 }
 
-#[test]
-fn old_events_and_unreferenced_checkpoints_expire_without_an_active_quota() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
-    let now = 1_704_110_400.;
+fn write_retention_fixture(root: &Path, now: Timestamp) -> Result<()> {
     fs::create_dir(root.join("sessions"))?;
     let file = root.join("sessions/old.jsonl");
     fs::write(
@@ -450,6 +446,20 @@ fn old_events_and_unreferenced_checkpoints_expire_without_an_active_quota() -> R
             "\n"
         ),
     )?;
+    // 使用与模拟时钟一致的文件时间，让文件在一百天后确实离开扫描范围。
+    fs::File::options()
+        .write(true)
+        .open(&file)?
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(now as u64))?;
+    Ok(())
+}
+
+#[test]
+fn old_events_and_unreferenced_checkpoints_expire_without_an_active_quota() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let now = 1_704_110_400.;
+    write_retention_fixture(root, now)?;
     let mut service = UsageService::open(&root.join("db"), root.into(), Some(root.into()))?;
     service.refresh(RefreshReason::SessionsChanged, now, |_| {})?;
     assert_eq!(service.store.events(0., now)?.len(), 1);
@@ -462,6 +472,40 @@ fn old_events_and_unreferenced_checkpoints_expire_without_an_active_quota() -> R
             0,
             "{table}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn active_files_keep_checkpoints_even_when_their_events_precede_origin_tracking() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let now = 1_704_110_400.;
+    write_retention_fixture(root, now)?;
+    let open = |name: &str| UsageService::open(&root.join(name), root.into(), Some(root.into()));
+    let events = {
+        let mut source = open("reference")?;
+        source.refresh(RefreshReason::SessionsChanged, now, |_| {})?;
+        source.store.events(0., now)?
+    };
+    open("legacy")?.store.insert(&events)?;
+    let db = rusqlite::Connection::open(root.join("legacy"))?;
+    for (elapsed, expected) in [(0., 1), (86400., 1), (100. * 86400., 0)] {
+        let mut service = open("legacy")?;
+        service.refresh(RefreshReason::SessionsChanged, now + elapsed, |_| {})?;
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM event_origins", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        for table in ["usage_events", "file_cursors", "session_checkpoints"] {
+            assert_eq!(
+                db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))?,
+                expected,
+                "{table}"
+            );
+        }
     }
     Ok(())
 }

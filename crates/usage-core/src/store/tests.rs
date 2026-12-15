@@ -207,7 +207,7 @@ fn quota_collisions_preserve_polled_readings_and_filter_stale_session_values() -
         crate::service::quota_history(&store, 120.0, 140.0, "codex")?,
         vec![quota(90.0, 8.0), quota(120.0, 12.0), quota(140.0, 20.0)],
     );
-    crate::service::prune_local_usage(&mut store, 130.0)?;
+    crate::service::prune_local_usage(&mut store, 130.0, &Default::default())?;
     assert_eq!(
         crate::service::quota_history(&store, 130.0, 150.0, "codex")?,
         vec![quota(120.0, 12.0), quota(140.0, 20.0)]
@@ -276,9 +276,9 @@ fn swift_v3_rows_and_rust_updates_keep_the_same_storage_format() -> Result<()> {
         )?,
         1
     );
-    crate::service::prune_local_usage(&mut store, 100.25)?;
+    crate::service::prune_local_usage(&mut store, 100.25, &Default::default())?;
     assert_eq!(store.events(100.25, 101.0)?, vec![event()]);
-    crate::service::prune_local_usage(&mut store, 100.5)?;
+    crate::service::prune_local_usage(&mut store, 100.5, &Default::default())?;
     assert!(store.events(100.25, 101.0)?.is_empty());
     assert_eq!(
         fixture.query_row("SELECT tokens FROM official_usage_days", [], |row| row

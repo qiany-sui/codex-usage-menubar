@@ -28,14 +28,18 @@ pub(crate) fn quota_history(
     Ok(merged)
 }
 
-pub(crate) fn prune_local_usage(store: &mut Store, cutoff: Timestamp) -> Result<()> {
+pub(crate) fn prune_local_usage(
+    store: &mut Store,
+    cutoff: Timestamp,
+    indexer: &SessionIndexer,
+) -> Result<()> {
     let mut anchors = Vec::new();
     for id in store.quota_ids()? {
         let history = quota_history(store, cutoff, 64_092_211_200.0, &id)?;
         let predecessor = history.first().map_or(cutoff, |q| q.fetched_at.min(cutoff));
         anchors.push((id, predecessor));
     }
-    store.prune_before(cutoff, &anchors)
+    store.prune_before(cutoff, &anchors, &indexer.retained_files(cutoff))
 }
 
 impl UsageService {
@@ -214,7 +218,7 @@ impl UsageService {
         if let Some(cutoff) = cutoff
             && self.last_cleanup.is_none_or(|previous| cutoff != previous)
         {
-            prune_local_usage(&mut self.store, cutoff)?;
+            prune_local_usage(&mut self.store, cutoff, &self.indexer)?;
             self.retained_since = self.store.retained_since()?;
             self.last_cleanup = Some(cutoff);
         }

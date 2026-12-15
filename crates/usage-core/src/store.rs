@@ -444,6 +444,7 @@ impl Store {
         &mut self,
         events_before: Timestamp,
         anchors: &[(String, Timestamp)],
+        retained_files: &std::collections::HashSet<Vec<u8>>,
     ) -> Result<()> {
         ensure!(events_before.is_finite(), "invalid usage prune cutoff");
         let tx = self
@@ -474,16 +475,26 @@ impl Store {
                 [events_before],
             )?;
         }
-        // 只回收由新索引建立且不再持有任何贡献的游标，保留旧 v3 和待修复的检查点。
-        tx.execute_batch(
-            "DELETE FROM file_cursors WHERE path_hash IN (
-                SELECT c.path_hash FROM session_checkpoints c WHERE c.invalid=0
-                AND NOT EXISTS (SELECT 1 FROM event_origins o WHERE o.path_hash=c.path_hash)
-                AND NOT EXISTS (SELECT 1 FROM session_quota_origins o WHERE o.path_hash=c.path_hash)
-            );
-            DELETE FROM session_checkpoints WHERE NOT EXISTS (
+        // 旧 Swift 记录没有来源标记。仍在扫描范围内的日志也需要保留游标，避免每次启动重读。
+        {
+            let mut candidates = tx.prepare(
+                "SELECT c.path_hash FROM session_checkpoints c WHERE c.invalid=0
+                 AND NOT EXISTS (SELECT 1 FROM event_origins o WHERE o.path_hash=c.path_hash)
+                 AND NOT EXISTS (SELECT 1 FROM session_quota_origins o WHERE o.path_hash=c.path_hash)",
+            )?;
+            let mut remove = tx.prepare("DELETE FROM file_cursors WHERE path_hash=?")?;
+            for hash in candidates.query_map([], |row| row.get::<_, Vec<u8>>(0))? {
+                let hash = hash?;
+                if !retained_files.contains(&hash) {
+                    remove.execute([hash])?;
+                }
+            }
+        }
+        tx.execute(
+            "DELETE FROM session_checkpoints WHERE NOT EXISTS (
                 SELECT 1 FROM file_cursors f WHERE f.path_hash=session_checkpoints.path_hash
-            );",
+            )",
+            [],
         )?;
         tx.commit()?;
         if removed != 0 {

@@ -109,6 +109,14 @@ impl SessionIndexer {
         self.indexed.clear();
     }
 
+    pub(crate) fn retained_files(&self, cutoff: Timestamp) -> HashSet<Vec<u8>> {
+        self.indexed
+            .iter()
+            .filter(|(_, (snapshot, _))| unix_seconds(snapshot.modified) >= cutoff)
+            .map(|(path, _)| path_hash(path))
+            .collect()
+    }
+
     pub(crate) fn index(
         &mut self,
         home: &Path,
@@ -231,7 +239,7 @@ impl SessionIndexer {
             });
         }
 
-        let path_hash = Sha256::digest(swift_path(path).as_bytes()).to_vec();
+        let path_hash = path_hash(path);
         let previous = store.cursor(&path_hash)?;
         let checkpoint = store.session_checkpoint(&path_hash)?;
         let same_file = previous
@@ -535,6 +543,10 @@ fn is_link(metadata: &Metadata) -> bool {
     {
         metadata.file_type().is_symlink()
     }
+}
+
+fn path_hash(path: &Path) -> Vec<u8> {
+    Sha256::digest(swift_path(path).as_bytes()).to_vec()
 }
 
 fn swift_path(path: &Path) -> String {
