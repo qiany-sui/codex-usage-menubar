@@ -30,11 +30,11 @@ export function icon(name) {
   return `<svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true">${iconPaths[name]}</svg>`;
 }
 
-export function tokenButton(value, { formatted = false, className = "" } = {}) {
+export function tokenButton(value, { showUnit = false, className = "" } = {}) {
   if (!Number.isFinite(value)) return "—";
   const exact = `${number.format(value)} Token`;
   return `<button type="button" class="token-copy${className ? ` ${className}` : ""}" data-copy="${String(value)}" title="复制 ${exact}" aria-label="复制 ${exact}">
-    <strong>${formatted ? exact : compact(value)}</strong>${icon("copy")}</button>`;
+    <strong>${compact(value)}${showUnit ? " <small>Token</small>" : ""}</strong>${icon("copy")}</button>`;
 }
 
 export function recordHelp(key) {
@@ -46,10 +46,11 @@ export function recordHelp(key) {
 
 export function compact(value) {
   const magnitude = Math.abs(value);
-  if (magnitude < 10_000) return String(value);
-  const large = magnitude >= 100_000_000;
-  const tenths = Math.round(magnitude / (large ? 10_000_000 : 1000));
-  return `${value < 0 ? "-" : ""}${(tenths / 10).toFixed(1)}${large ? "亿" : "万"}`;
+  if (magnitude < 10_000) return number.format(value);
+  const sign = value < 0 ? "-" : "";
+  const tenThousands = Math.round(magnitude / 1_000) / 10;
+  if (tenThousands < 10_000) return `${sign}${tenThousands.toFixed(1)}万`;
+  return `${sign}${(Math.round(magnitude / 1_000_000) / 100).toFixed(2)}亿`;
 }
 
 export function percentage(value) {
@@ -104,7 +105,7 @@ export function models({ modelUsage: usage, reading }, collapsible) {
     return `<details name="${collapsible ? "overview" : "detail"}-model" data-disclosure="model:${escape(entry.model ?? "")}">
       <summary><span class="model-name" title="${name}">${name}</span>
         ${share == null ? "" : progressBar(share, "model-progress")}
-        <small class="model-share">${escape(percentage(share))}</small><strong>${compact(modelTokens[index])}</strong>
+        <small class="model-share">${escape(percentage(share))}</small><strong title="${number.format(modelTokens[index])} Token">${compact(modelTokens[index])}</strong>
         <i class="chevron" aria-hidden="true"></i></summary>
       ${usageMetrics(entry.usage, reading)}
     </details>`;

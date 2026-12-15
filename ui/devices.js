@@ -1,4 +1,4 @@
-import { escape, icon, time, number, shareOf, percentage, tokenButton, recordHelp, progressBar } from "./format.js";
+import { escape, icon, time, number, compact, shareOf, percentage, tokenButton, recordHelp, progressBar } from "./format.js";
 
 const status = {
   localLive: "本机统计",
@@ -67,8 +67,8 @@ export function deviceView(state) {
 
   function duplicateNotice(tokens) {
     if (!(tokens > 0)) return "";
-    const message = `重复记录已去重，设备分项相加比合计多 ${number.format(tokens)} Token。`;
-    return `<p class="duplicate-note" title="${message}">${message}</p>`;
+    const message = (count) => `重复记录已去重，设备分项相加比合计多 ${count} Token。`;
+    return `<p class="duplicate-note" title="${message(number.format(tokens))}">${message(compact(tokens))}</p>`;
   }
 
   function deviceSection(title, kind, key, record) {

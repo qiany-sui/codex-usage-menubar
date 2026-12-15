@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
+import { compact } from "../ui/format.js";
 import { mountPanel } from "../ui/panel.js";
 const index = await readFile(new URL("../ui/index.html", import.meta.url), "utf8");
 const stylesheet = await readFile(new URL("../ui/style.css", import.meta.url), "utf8");
@@ -394,6 +395,47 @@ test("low quota is flagged for tight pace, long waits, and missing pace", async 
     assert.equal(page.document.documentElement.classList.contains("low"), expected,
       `used ${usedPercent}%, ${secondsLeft}s until reset`);
   }
+});
+
+test("Token counts use grouping, tenths of 万 and hundredths of 亿 with carry", () => {
+  for (const [value, expected] of [
+    [0, "0"], [8_532, "8,532"], [9_999, "9,999"], [10_000, "1.0万"],
+    [176_000, "17.6万"], [98_476_803, "9847.7万"], [99_999_499, "9999.9万"],
+    [99_999_500, "1.00亿"], [100_000_000, "1.00亿"], [100_500_000, "1.01亿"],
+    [123_456_789, "1.23亿"], [999_500_000, "10.00亿"],
+  ]) assert.equal(compact(value), expected, String(value));
+});
+
+test("detail totals match the compact lists and keep the exact tooltip, accessible name and copy value", async () => {
+  const copied = [];
+  const page = await mount({ clipboard: { async writeText(value) { copied.push(value); } } });
+  const tokens = 98_476_803;
+  const fixture = { ...twoDevices, snapshot: snapshot(tokens), devices: [device("mac", "Mac", tokens, true, "complete")] };
+  for (const view of ["overview", "trend", "history"]) {
+    assert.match(page.show(fixture, view), /<strong>9847\.7万<\/strong>/);
+  }
+  for (const target of [{ kind: "day", key: dayKey }, { kind: "cycle", key: String(start / 1000) }]) {
+    for (const deviceId of [undefined, "mac"]) {
+      const detail = page.detail(fixture, { ...target, deviceId });
+      const button = detail.match(/class="detail-total">\s*<button[^>]*>[\s\S]*?<\/button>/)?.[0] ?? "";
+      assert.match(button, /<strong>9847\.7万 <small>Token<\/small><\/strong>/);
+      assert.match(button, /title="复制 98,476,803 Token"/);
+      assert.match(button, /aria-label="复制 98,476,803 Token"/);
+      await click(page.modal, { copy: button.match(/data-copy="(\d+)"/)?.[1] });
+    }
+  }
+  assert.deepEqual(copied, Array(4).fill("98476803"));
+});
+
+test("model totals, daily averages and duplicate counts keep exact hover values", () => {
+  const data = snapshot(123_456_789, 123_456_789, "complete", 176_123);
+  data.recentDays = Array.from({ length: 7 }, (_, i) => ({ ...data.today, day: "2026-11-" + (19 + i) }));
+  const fixture = { ...twoDevices, snapshot: data };
+  const overview = ui.show(fixture, "overview");
+  assert.match(overview, /class="model-share"[^<]*<\/small><strong title="123,456,789 Token">1\.23亿<\/strong>/);
+  assert.match(overview, /title="[^"]*176,123 Token。">[^<]*17\.6万 Token。/);
+  const trend = ui.show(fixture, "trend");
+  assert.match(trend, /class="trend-average" title="123,456,789 Token"><small>日均 Token<\/small><strong>1\.23亿<\/strong>/);
 });
 
 test("positive input shows cache hit rate and clicking a Token value copies the raw count", async () => {

@@ -512,8 +512,8 @@ details[open] > summary > .chevron { transform: rotate(135deg); }
 .detail-section, .prefs-section { padding: var(--dark-card-padding, 9px 10px); }
 .detail-section > h3, .prefs-section > h3, .prefs-section > .section-heading { margin-bottom: 6px; }
 .detail-total { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 7px; }
-.detail-total .token-copy { font-size: 25px; line-height: 1.14; letter-spacing: -.6px; white-space: normal; }
-.detail-total .token-copy strong { overflow-wrap: anywhere; }
+.detail-total .token-copy { font-size: 25px; line-height: 1.14; letter-spacing: -.6px; }
+.detail-total .token-copy small { font-size: 13px; font-weight: 500; letter-spacing: normal; }
 .detail-hero .metrics { margin-top: 8px; }
 .detail-hero > .cycle-quota {
   display: flex;

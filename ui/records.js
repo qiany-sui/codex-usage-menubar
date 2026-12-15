@@ -65,11 +65,12 @@ export function usageView(state) {
     const complete = known.length === 7 && known.every((day) => day.reading.coverage === "complete");
     const largest = visible ? Math.max(1, ...known.map((day) => day.displayedTokens)) : 1;
     const total = visible ? known.reduce((sum, day) => sum + day.displayedTokens, 0) : 0;
+    const average = complete ? Math.trunc(total / days.length) : null;
     return `<div class="page-scroll" data-scroll>
       <section class="card trend-summary">
         ${visible ? `<div class="section-heading">
           <div><h2>${configured() ? "7 天已记录合计" : "7 天本机合计"}</h2>${total > 0 || complete ? tokenButton(total, { className: "today-value" }) : "<strong>—</strong>"}</div>
-          <div class="trend-average"><small>日均 Token</small><strong>${complete ? compact(Math.trunc(total / days.length)) : "—"}</strong></div>
+          <div class="trend-average"${complete ? ` title="${number.format(average)} Token"` : ""}><small>日均 Token</small><strong>${complete ? compact(average) : "—"}</strong></div>
         </div>
         <div class="trend-chart" role="group" aria-label="最近 7 天 Token">
           ${days.map((day) => {
@@ -136,7 +137,7 @@ export function usageView(state) {
 
   function detailTotal(tokens, source, reading) {
     return reading.visible ? `<div class="detail-total">
-      ${tokenButton(tokens, { formatted: true })}
+      ${tokenButton(tokens, { showUnit: true })}
       ${reading.note ? deviceNote(reading.note) : source ? `<span class="source-tag">${source}</span>` : ""}
     </div>` : `<p class="total-unavailable" role="status">${reading.note ? deviceNote(reading.note) : unavailable()}</p>`;
   }
